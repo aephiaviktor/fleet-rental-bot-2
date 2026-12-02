@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { ContractSnapshot } from '@sly-rentals/core';
-import { clearPendingBonusBid, loadBonusSettings, readPendingBonusBid, saveBonusSettings, savePendingBonusBid } from '../src/bonus-store.js';
+import { nextBonusCheck } from '../src/bonus-schedule.js';
+import { clearPendingBonusBid, loadBonusSchedule, loadBonusSettings, readPendingBonusBid, saveBonusSchedule, saveBonusSettings, savePendingBonusBid } from '../src/bonus-store.js';
 import { BONUS_OVERBID_MIN_REMAINING_MS, ourBonusDefender, planBonusReservation, selectBonusEntries } from '../src/bonus-strategy.js';
 import type { FleetContractSnapshot, FleetWatchEntry } from '../src/model.js';
 
@@ -98,6 +99,10 @@ test('FCFS starts disabled and rules are isolated by Player Profile', async () =
     assert.equal(await readPendingBonusBid(directory, profile, contractAddress), undefined);
     await clearPendingBonusBid(directory, wallet, contractAddress);
     assert.equal(await readPendingBonusBid(directory, wallet, contractAddress), undefined);
+    const checks = new Map([[contractAddress, nextBonusCheck(endsAt - 100_000, endsAt)]]);
+    await saveBonusSchedule(directory, profile, wallet, checks);
+    assert.deepEqual(await loadBonusSchedule(directory, profile, wallet), checks);
+    assert.equal((await loadBonusSchedule(directory, wallet, profile)).size, 0);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

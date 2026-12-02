@@ -39,7 +39,12 @@ They report incomplete history and RPC failures separately from a verified zero.
 FCFS is saved per Player Profile and uses the signing wallet and Helius Sender.
 For fleets also in Fleet Reservations, FCFS checks that the fleet is enabled and safe.
 
-The bot watches the next reservation slot during the active rental. It uses the contract's
+FCFS checks only enabled fleets, batching those due in the same cycle. It checks a newly
+enabled fleet once to establish its schedule, checks 10 seconds after the active rental ends,
+and then checks every 24 hours until the next handover. If the next rental has yet to activate
+at handover, it retries once a minute for up to five minutes. Check times survive restarts.
+
+The bot uses the contract's
 minimum allowed duration and an opening ATLAS premium of one day's rate, raised if the
 protocol minimum requires it. A rival can be overbid repeatedly while the active rental
 has at least 24 hours left and the required premium fits the fleet's Max bid. The funding

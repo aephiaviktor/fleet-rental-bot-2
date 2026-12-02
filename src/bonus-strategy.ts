@@ -217,7 +217,7 @@ export function ourBonusDefender(raw: ContractSnapshot, settings: Pick<AppSettin
   return queued != null && (queued.borrowerProfile === settings.playerProfile || queued.borrower === settings.walletAddress);
 }
 
-function chainNow(fleet: BonusFleet): number {
+export function chainNow(fleet: BonusFleet): number {
   return fleet.raw.nowSeconds * 1_000 + (performance.now() - fleet.receivedAtMs);
 }
 
@@ -237,15 +237,11 @@ export async function executeBonusBid(
   if (pending) {
     const result = await rpc.getSignatureStatuses([signature(pending.signature)], { searchTransactionHistory: true }).send();
     const observed = result.value[0];
-    if (observed?.confirmationStatus === 'finalized') {
-      await clearPendingBonusBid(dataDirectory, walletAddress, contract);
-      return observed.err ? warning('Previous FCFS bid failed on chain') : waiting('FCFS bid confirmed · checking the queue');
-    }
-    if (observed || await rpc.getBlockHeight({ commitment: 'finalized' }).send() <= BigInt(pending.lastValidBlockHeight)) {
+    if (observed?.confirmationStatus !== 'finalized'
+      && (observed || await rpc.getBlockHeight({ commitment: 'finalized' }).send() <= BigInt(pending.lastValidBlockHeight))) {
       return { status: 'pending', detail: 'Waiting for FCFS bid confirmation' };
     }
     await clearPendingBonusBid(dataDirectory, walletAddress, contract);
-    return waiting('Previous FCFS bid expired · checking the queue');
   }
 
   const initial = planBonusReservation(entry, rule, fleet.snapshot, ourBonusDefender(fleet.raw, settings), chainNow(fleet));

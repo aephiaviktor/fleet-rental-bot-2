@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { BonusCheck } from './bonus-schedule.js';
 import { requireSolanaAddress } from './solana-address.js';
 
 export const DEFAULT_BONUS_MINIMUM_RATE = 3_000;
@@ -78,6 +79,24 @@ export async function saveBonusSettings(directory: string, profile: string, sett
   const validated = validateSettings(settings);
   await writeJson(settingsPath(directory, profile), validated);
   return validated;
+}
+
+function schedulePath(directory: string, profile: string, wallet: string): string {
+  return path.join(directory, 'bonus-scheduler', `${requireSolanaAddress(profile, 'Player Profile')}-${requireSolanaAddress(wallet, 'Wallet')}.json`);
+}
+
+export async function loadBonusSchedule(directory: string, profile: string, wallet: string): Promise<Map<string, BonusCheck>> {
+  const saved = await readJson<Record<string, BonusCheck>>(schedulePath(directory, profile, wallet)).catch(error => {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  });
+  return new Map(Object.entries(saved ?? {}).filter(([, check]) => check
+    && Number.isSafeInteger(check.nextAtMs) && check.nextAtMs > 0
+    && (check.handoverAtMs === null || (Number.isSafeInteger(check.handoverAtMs) && check.handoverAtMs > 0))));
+}
+
+export function saveBonusSchedule(directory: string, profile: string, wallet: string, checks: Map<string, BonusCheck>): Promise<void> {
+  return writeJson(schedulePath(directory, profile, wallet), Object.fromEntries(checks));
 }
 
 function pendingPath(directory: string, wallet: string, contract: string): string {

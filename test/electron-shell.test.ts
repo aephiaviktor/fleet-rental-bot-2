@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { nextBonusCheck } from '../src/bonus-schedule.js';
+import { selectBonusEntries } from '../src/bonus-strategy.js';
 
 test('Electron shell keeps renderer sandboxed and runs both automated bid strategies in the main process', async () => {
   const main = await readFile('electron/main.cjs', 'utf8');
@@ -22,6 +24,85 @@ test('Electron shell keeps renderer sandboxed and runs both automated bid strate
   assert.match(main, /requestSingleInstanceLock/);
   assert.match(main, /INSTANCE\.title/);
   assert.match(main, /icon:\s*INSTANCE\.icon/);
+});
+
+test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed handover', async () => {
+  const main = await readFile('electron/main.cjs', 'utf8');
+  const source = main.slice(main.indexOf('function scheduleBonusPoll('), main.indexOf('async function scheduleLcfsAttempts('));
+  const initialTime = 2_000_000_000_000;
+  const day = 86_400_000;
+  let now = initialTime;
+  let rentalEnd: number | null = now + 120_000;
+  let timerDelay: number | undefined;
+  const batches: string[][] = [];
+  const attempts: string[] = [];
+  const armed = (contractAddress: string) => ({ contractAddress, fcfs: true, maximumBidAtlas: 4000, market: true as const });
+  let rules = [armed('one'), armed('two'), armed('later'), { ...armed('disabled'), fcfs: false }, armed('unsafe')];
+  let saved = new Map([['later', { nextAtMs: now + day, handoverAtMs: null }], ['disabled', { nextAtMs: now, handoverAtMs: null }]]);
+  const modules = {
+    'bonus-store': {
+      loadBonusSettings: async () => ({ minimumRateAtlasPerDay: 3000, rules }),
+      loadBonusSchedule: async () => saved,
+      saveBonusSchedule: async (_directory: string, _profile: string, _wallet: string, checks: typeof saved) => { saved = checks; },
+    },
+    'watchlist-store': { loadWatchlist: async () => ({ entries: [{ ...armed('unsafe'), enabled: true, canSafelyOperate: false }] }) },
+    'bonus-schedule': { nextBonusCheck },
+    'rpc-fetch-limiter': { withRpcDeadline: (_signal: AbortSignal, operation: () => unknown) => operation() },
+    'bonus-strategy': {
+      selectBonusEntries, resolveBonusFaction: async () => 'MUD', chainNow: () => now,
+      pollBonusFleets: async (contracts: string[]) => {
+        batches.push(Array.from(contracts));
+        return { outsideFaction: new Set(), fleets: new Map(contracts.map(contract => [contract, {
+          snapshot: { activeRentalEndsAtMs: rentalEnd, rentalRateAtlasPerDay: 3500, minimumDurationSeconds: 86400 },
+        }])) };
+      },
+      ourBonusDefender: () => false,
+      planBonusReservation: () => ({ kind: 'blocked' }),
+      executeBonusBid: async ({ contractAddress }: { contractAddress: string }) => {
+        attempts.push(contractAddress);
+        return { status: 'waiting', detail: 'Our bid is holding' };
+      },
+    },
+  };
+  const start = () => runInNewContext(`${source}\npollBonusStrategy;`, {
+    AbortSignal, Date: { now: () => now }, clearTimeout: () => { timerDelay = undefined; },
+    setTimeout: (_callback: () => void, delay: number) => { timerDelay = delay; },
+    bonusGeneration: 0, bonusTimer: null, bonusPolling: false, bonusSchedule: null, bonusStatus: { profile: '', rows: {} },
+    mainWindow: { isDestroyed: () => false, webContents: { send() {} } },
+    app: { getPath: () => '/data' }, watchlistPath: () => '/watchlist', historyDatabasePath: () => '/history',
+    domainModule: async (name: keyof typeof modules) => modules[name],
+    loadRuntimeSettings: async () => ({ playerProfile: 'profile', walletAddress: 'wallet', useHeliusSender: true, hotWalletSecret: 'test', rpcUrl: 'rpc' }),
+    requireAephiaAccess: async () => {},
+  });
+  await start()();
+  assert.deepEqual(batches, [['one', 'two']]);
+  assert.deepEqual(attempts, ['one', 'two']);
+  assert.equal(saved.has('disabled'), false);
+  assert.equal(timerDelay, 130_000);
+
+  const poll = start();
+  await poll();
+  assert.equal(batches.length, 1);
+  assert.equal(timerDelay, 130_000);
+  now += 130_000;
+  rentalEnd = null;
+  await poll();
+  assert.deepEqual(batches[1], ['one', 'two']);
+  assert.equal(timerDelay, 60_000);
+  now += 60_000;
+  rentalEnd = now + 5 * day;
+  await poll();
+  assert.equal(saved.get('one')?.nextAtMs, now + day);
+  assert.equal(saved.get('two')?.nextAtMs, now + day);
+  now += day;
+  await poll();
+  assert.deepEqual(batches.at(-1), ['one', 'two', 'later']);
+  assert.equal(timerDelay, day);
+
+  rules = [];
+  await poll();
+  assert.equal(timerDelay, undefined);
+  assert.equal(saved.size, 0);
 });
 
 test('renderer uses a restrictive content security policy', async () => {

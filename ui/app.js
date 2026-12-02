@@ -300,8 +300,9 @@ function activeBonusListings(market, configuration, report) {
   return (market?.rows ?? []).map(listing => {
     const status = armed.has(listing.contractAddress) ? report?.rows[listing.contractAddress] : null;
     const live = status?.endsAtMs === listing.endsAtMs ? status : null;
+    const quote = live?.checkedAtMs >= market.fetchedAtMs ? live : null;
     return {
-      listing, live, rate: live?.rate ?? listing.rate,
+      listing, live, quote, rate: quote?.rate ?? listing.rate,
       ends: listing.endsAtMs,
     };
   }).filter(({ rate, ends }) => rate >= configuration.minimumRateAtlasPerDay && ends > now);
@@ -335,14 +336,14 @@ function renderBonusStrategy(force = false) {
   const rules = new Map(configuration.rules.map(rule => [rule.contractAddress, rule]));
   const watched = new Map((S.document?.entries ?? []).map(entry => [entry.contractAddress, entry]));
   const demandRun = bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === S.settings?.rpcUrl ? bonusDemandRequest : null;
-  const rows = activeBonusListings(market, configuration, report).map(({ listing, live, rate, ends }) => {
+  const rows = activeBonusListings(market, configuration, report).map(({ listing, live, quote, rate, ends }) => {
     const { contractAddress } = listing;
     const entry = watched.get(contractAddress);
     const result = entry && S.live.get(entry.id);
     const snapshot = result?.ok && result.row.entry.contractAddress === contractAddress ? result.row.snapshot : null;
     const rule = rules.get(contractAddress) ?? { contractAddress, fcfs: false, maximumBidAtlas: 0 };
-    const duration = live?.minimumSeconds ?? listing.minimumSeconds;
-    const nextBid = live ? live.bidAtlas : listing.bidAtlas;
+    const duration = quote?.minimumSeconds ?? listing.minimumSeconds;
+    const nextBid = quote ? quote.bidAtlas : listing.bidAtlas;
     const estimate = nextBid == null || rate == null || duration == null ? null : nextBid + rate * duration / 86400;
     const legacyOrphan = rule.fcfs && !entry && !rule.market;
     const detail = rule.fcfs && entry?.enabled === false ? 'Fleet paused'
@@ -353,7 +354,7 @@ function renderBonusStrategy(force = false) {
     return {
       contractAddress, rule, live,
       name: snapshot?.fleetName || listing?.fleetName || entry?.label || contractAddress,
-      rate, ends, duration, openingBid: rate, nextBid, requiredAtlas: live ? live.requiredAtlas : estimate,
+      rate, ends, duration, openingBid: rate, nextBid, requiredAtlas: quote ? quote.requiredAtlas : estimate,
       maximumBidAtlas: rule.maximumBidAtlas, fcfsEnabled: rule.fcfs && !legacyOrphan, detail, pending, proof,
       wallets: proof?.status === 'verified' ? proof.wallets : null,
     };
@@ -399,6 +400,7 @@ function renderBonusStrategy(force = false) {
     fcfs.onchange = () => void saveBonusRule({ ...rule, fcfs: fcfs.checked, market: true });
     fcfsCell.append(fcfs);
     const status = el('td', detail, live?.status === 'warning' ? 'funding-unknown' : live?.status === 'submitted' ? 'funding-ready' : '');
+    if (live?.checkedAtMs) status.title = `Last FCFS check · ${RulesDisplay.utc(live.checkedAtMs)}`;
     const demandCell = el('td', pending ? 'Loading…' : proof ? null : '—');
     if (proof) {
       const diagnostic = el('button', bonusDemandLabel(proof), 'bonus-demand-result');

@@ -20,6 +20,7 @@ let bonusTimer = null;
 let bonusPolling = false;
 let bonusGeneration = 0;
 let bonusStatus = { profile: '', rows: {}, message: '' };
+let bonusSchedule = null;
 let bonusMarketCache = null;
 let aephiaAccessState = { status: 'unknown', message: 'Aephia API key validation required.', checkedAt: 0, tokenKey: '' };
 let aephiaValidationTimer = null;
@@ -224,10 +225,10 @@ function clearLcfsTimers() {
   lcfsTimers.clear();
 }
 
-function scheduleBonusPoll(delayMs = 0) {
+function scheduleBonusPoll(atMs = Date.now()) {
   clearTimeout(bonusTimer);
-  if (!bonusPolling && mainWindow && !mainWindow.isDestroyed()) {
-    bonusTimer = setTimeout(() => void pollBonusStrategy(), delayMs);
+  if (Number.isFinite(atMs) && !bonusPolling && mainWindow && !mainWindow.isDestroyed()) {
+    bonusTimer = setTimeout(() => void pollBonusStrategy(), Math.max(0, atMs - Date.now()));
   }
 }
 
@@ -241,14 +242,19 @@ async function pollBonusStrategy() {
   const generation = bonusGeneration;
   const current = () => generation === bonusGeneration && mainWindow && !mainWindow.isDestroyed();
   const status = { profile: '', rows: {}, message: '' };
+  let schedule = null;
+  let nextPollAtMs = Infinity;
   const publish = () => {
     if (!current()) return;
     bonusStatus = { ...status, rows: { ...status.rows } };
     mainWindow.webContents.send('bonus:status', bonusStatus);
   };
   try {
-    const [{ loadBonusSettings }, { loadWatchlist }, settings] = await Promise.all([
+    const [{ loadBonusSettings, loadBonusSchedule, saveBonusSchedule }, { loadWatchlist }, settings,
+      { nextBonusCheck }, { selectBonusEntries, resolveBonusFaction, pollBonusFleets, chainNow,
+        ourBonusDefender, planBonusReservation, executeBonusBid }] = await Promise.all([
       domainModule('bonus-store'), domainModule('watchlist-store'), loadRuntimeSettings(),
+      domainModule('bonus-schedule'), domainModule('bonus-strategy'),
     ]);
     const directory = app.getPath('userData');
     status.profile = settings.playerProfile;
@@ -256,17 +262,37 @@ async function pollBonusStrategy() {
     const [strategy, watchlist] = await Promise.all([
       loadBonusSettings(directory, settings.playerProfile), loadWatchlist(watchlistPath()),
     ]);
-    const { selectBonusEntries } = await domainModule('bonus-strategy');
     const armed = selectBonusEntries(strategy.rules, watchlist.entries);
-    if (!armed.length || !current()) return;
+    if (!current()) return;
     if (!settings.useHeliusSender || !settings.hotWalletSecret || !settings.rpcUrl) {
-      status.message = 'To run FCFS, configure the signing wallet and RPC and enable Helius Sender in Settings.';
+      if (armed.length) status.message = 'To run FCFS, configure the signing wallet and RPC and enable Helius Sender in Settings.';
       return;
     }
+    const { playerProfile: profile, walletAddress: wallet } = settings;
+    const key = `${profile}:${wallet}`;
+    const previous = bonusSchedule?.key === key ? bonusSchedule.checks : await loadBonusSchedule(directory, profile, wallet);
+    if (!current()) return;
+    const checks = new Map();
+    const due = [];
+    const startedAtMs = Date.now();
+    for (const candidate of armed) {
+      const { contractAddress } = candidate.entry;
+      const check = previous.get(contractAddress);
+      if (check?.nextAtMs > startedAtMs) {
+        checks.set(contractAddress, check);
+      } else {
+        due.push(candidate);
+        checks.set(contractAddress, nextBonusCheck(startedAtMs, null, check, true));
+      }
+      if (bonusStatus.profile === profile && bonusStatus.rows[contractAddress]) {
+        status.rows[contractAddress] = bonusStatus.rows[contractAddress];
+      }
+    }
+    schedule = { key, checks, save: due.length || checks.size !== previous.size
+      ? () => saveBonusSchedule(directory, profile, wallet, checks) : null };
+    if (!due.length) return;
     await requireAephiaAccess();
-    const [{ withRpcDeadline }, { resolveBonusFaction, pollBonusFleets, ourBonusDefender, planBonusReservation, executeBonusBid }] = await Promise.all([
-      domainModule('rpc-fetch-limiter'), domainModule('bonus-strategy'),
-    ]);
+    const { withRpcDeadline } = await domainModule('rpc-fetch-limiter');
     if (!current()) return;
     const faction = await withRpcDeadline(AbortSignal.timeout(10_000), () => resolveBonusFaction(settings.playerProfile, settings.rpcUrl)).catch(() => null);
     if (!faction) {
@@ -275,24 +301,34 @@ async function pollBonusStrategy() {
     }
     if (!current()) return;
     const { fleets, outsideFaction } = await withRpcDeadline(AbortSignal.timeout(12_000), () => pollBonusFleets(
-      armed.map(({ entry }) => entry.contractAddress), settings.rpcUrl, faction,
+      due.map(({ entry }) => entry.contractAddress), settings.rpcUrl, faction,
     ));
     if (outsideFaction.size) status.message = `${outsideFaction.size} FCFS rule(s) paused outside ${faction}.`;
-    const work = armed.map(({ entry, rule }) => ({ entry, fleet: fleets.get(entry.contractAddress), rule }));
+    const work = due.map(({ entry, rule }) => ({ entry, fleet: fleets.get(entry.contractAddress), rule }));
     work.sort((a, b) => (a.fleet?.snapshot.minimumDurationSeconds ?? Infinity) - (b.fleet?.snapshot.minimumDurationSeconds ?? Infinity));
+    const checkedAtMs = Date.now();
     for (const { entry, fleet, rule } of work) {
       if (!current()) break;
       const contract = entry.contractAddress;
-      if (outsideFaction.has(contract)) continue;
+      const check = previous.get(contract);
+      if (outsideFaction.has(contract)) {
+        checks.set(contract, nextBonusCheck(checkedAtMs, null));
+        status.rows[contract] = { status: 'waiting', detail: `Fleet outside ${faction}` };
+        continue;
+      }
       if (!fleet) {
+        checks.set(contract, nextBonusCheck(checkedAtMs, null, check));
         status.rows[contract] = { status: 'warning', detail: 'Live rental state unavailable' };
         continue;
       }
       const { snapshot } = fleet;
-      const nowMs = fleet.raw.nowSeconds * 1_000;
+      const nowMs = chainNow(fleet);
+      const endsAtMs = snapshot.activeRentalEndsAtMs;
+      const localEndMs = endsAtMs === null ? null : Date.now() + endsAtMs - nowMs;
+      checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check));
       const plan = planBonusReservation(entry, rule, snapshot, ourBonusDefender(fleet.raw, settings), nowMs);
       const row = {
-        faction,
+        faction, checkedAtMs,
         rate: snapshot.rentalRateAtlasPerDay, minimumSeconds: snapshot.minimumDurationSeconds,
         endsAtMs: snapshot.activeRentalEndsAtMs, bidAtlas: plan.kind === 'ready' ? plan.bidAtlas : null,
         requiredAtlas: plan.kind === 'ready' ? plan.requiredAtlas : null,
@@ -315,10 +351,22 @@ async function pollBonusStrategy() {
     }
   } catch {
     status.message = 'Bonus Strategy is waiting for valid access and fresh rental data.';
+    if (!schedule) {
+      const { BONUS_RPC_RETRY_MS } = await domainModule('bonus-schedule');
+      nextPollAtMs = Date.now() + BONUS_RPC_RETRY_MS;
+    }
   } finally {
+    if (current() && schedule) {
+      bonusSchedule = schedule;
+      nextPollAtMs = Math.min(...Array.from(schedule.checks.values(), check => check.nextAtMs));
+      if (schedule.save) {
+        try { await schedule.save(); }
+        catch { status.message = 'FCFS could not save the next check times for restart.'; }
+      }
+    }
     publish();
     bonusPolling = false;
-    scheduleBonusPoll(current() ? 10_000 : 0);
+    scheduleBonusPoll(current() ? nextPollAtMs : Date.now());
   }
 }
 

@@ -71,7 +71,10 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
     mainWindow: { isDestroyed: () => false, webContents: { send() {} } },
     app: { getPath: () => '/data' }, watchlistPath: () => '/watchlist', historyDatabasePath: () => '/history',
     domainModule: async (name: keyof typeof modules) => modules[name],
-    loadRuntimeSettings: async () => ({ playerProfile: 'profile', walletAddress: 'wallet', useHeliusSender: true, hotWalletSecret: 'test', rpcUrl: 'rpc' }),
+    loadRuntimeSettings: async () => ({
+      playerProfile: 'profile', walletAddress: 'wallet', useHeliusSender: false,
+      bonusSender: { useHeliusSender: false }, hotWalletSecret: 'test', rpcUrl: 'rpc',
+    }),
     requireAephiaAccess: async () => {},
   });
   await start()();

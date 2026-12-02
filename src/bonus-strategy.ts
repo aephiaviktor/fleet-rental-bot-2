@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { bonusDemandContext, type BonusDemandContext } from './bonus-demand.js';
 import { clearPendingBonusBid, readPendingBonusBid, savePendingBonusBid, type BonusRule } from './bonus-store.js';
 import { loadAtlasBalance, recordPendingFunding, requiredAtlasFunding, withFundingLock } from './funding.js';
-import { prepareSenderTransaction, submitPreparedToHelius } from './lcfs.js';
+import { prepareSenderTransaction, submitPreparedTransaction } from './lcfs.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetWatchEntry } from './model.js';
 import type { AtlasReservationPlan } from './reservation-plan.js';
 import { loadRawContractSnapshot, mapContractSnapshot } from './protocol-snapshot.js';
@@ -230,6 +230,7 @@ export async function executeBonusBid(
   const waiting = (detail: string): BonusAttemptResult => ({ status: 'waiting', detail });
   const warning = (detail: string): BonusAttemptResult => ({ status: 'warning', detail });
   const { walletAddress, playerProfile, rpcUrl } = settings;
+  const senderSettings = { ...settings, ...settings.bonusSender };
   const contract = entry.contractAddress;
   const rpc = createSolanaRpc(rpcUrl);
 
@@ -254,7 +255,7 @@ export async function executeBonusBid(
   const plan = { ...initial, bidAtlas };
   const built = await buildUnsignedAtlasReservation({ plan, walletAddress, challengerProfile: playerProfile, rpcUrl, snapshot: fleet.raw });
   if (!Array.isArray(built)) throw new Error('SDK did not return reservation instructions');
-  const prepared = await prepareSenderTransaction(built as Instruction[], settings, settings.hotWalletSecret);
+  const prepared = await prepareSenderTransaction(built as Instruction[], senderSettings, settings.hotWalletSecret);
   const required = requiredAtlasFunding(fleet.snapshot.rentalRateAtlasPerDay, plan.requestedDurationSeconds, bidAtlas);
   const simulation = await rpc.simulateTransaction(prepared.wire as Base64EncodedWireTransaction, {
     commitment: 'confirmed', encoding: 'base64', sigVerify: true,
@@ -300,7 +301,7 @@ export async function executeBonusBid(
 
     recordPendingFunding(walletAddress, prepared.wire, required);
     // Funding is reserved before sending, so the wallet lock can be released while Sender responds.
-    return { acknowledged: submitPreparedToHelius(prepared.wire).then(() => true, () => false) };
+    return { acknowledged: submitPreparedTransaction(prepared.wire, senderSettings).then(() => true, () => false) };
   }));
   if (!('acknowledged' in submission)) return submission;
   if (!await submission.acknowledged) return { status: 'pending', detail: 'Submission uncertain · checking for confirmation' };

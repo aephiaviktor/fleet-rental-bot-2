@@ -264,8 +264,8 @@ async function pollBonusStrategy() {
     ]);
     const armed = selectBonusEntries(strategy.rules, watchlist.entries);
     if (!current()) return;
-    if (!settings.useHeliusSender || !settings.hotWalletSecret || !settings.rpcUrl) {
-      if (armed.length) status.message = 'To run FCFS, configure the signing wallet and RPC and enable Helius Sender in Settings.';
+    if (!settings.hotWalletSecret || !settings.rpcUrl) {
+      if (armed.length) status.message = 'To run FCFS, configure the signing wallet and RPC in Settings.';
       return;
     }
     const { playerProfile: profile, walletAddress: wallet } = settings;
@@ -775,7 +775,7 @@ ipcMain.handle('settings:load', async () => {
 
 ipcMain.handle('settings:save', async (_event, settings) => {
   await requireAephiaAccess();
-  const [{ saveSettings }, { setRpcRequestsPerSecond }] = await Promise.all([
+  const [{ saveSettings, validateSettings }, { setRpcRequestsPerSecond }] = await Promise.all([
     domainModule('settings-store'), domainModule('fleet-database'),
   ]);
   const current = await loadSettingsWithSecrets();
@@ -790,8 +790,9 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   const replacements = {};
   if (replacementKey) replacements.aephiaApiKey = replacementKey;
   if (replacementWallet) replacements.hotWalletSecret = replacementWallet;
+  const nextSettings = validateSettings({ ...current, ...settings, aephiaApiKey: '',
+    walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress });
   if (Object.keys(replacements).length) await writeSecureValues(replacements);
-  const nextSettings = { ...current, ...settings, useRpcLimiter: false, aephiaApiKey: '', walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress };
   await saveSettings(settingsPath(), nextSettings);
   setRpcRequestsPerSecond(sharedDatabasePath(), nextSettings.rpcRequestsPerSecond);
   refreshBonusStrategy();

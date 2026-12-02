@@ -404,7 +404,7 @@ test('every displayed data column is selectable and LCFS and Ending In default v
   assert.equal(legacy.visibleColumns.includes('endingIn'), true);
 });
 
-test('Settings exposes LCFS lead time under the Helius section', async () => {
+test('Settings exposes LCFS lead time under Fleet Reservations', async () => {
   const [html, renderer, main, lcfs] = await Promise.all([
     readFile(new URL('../../ui/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../../ui/app.js', import.meta.url), 'utf8'),
@@ -414,8 +414,10 @@ test('Settings exposes LCFS lead time under the Helius section', async () => {
   assert.match(html, /id="settings-lcfs-lead-time"[^>]*min="5"/);
   const rpcIndex = html.indexOf('id="settings-rpc"');
   const warmIndex = html.indexOf('id="settings-warm-up-addresses"');
-  const senderIndex = html.indexOf('<h3>Helius Sender</h3>');
-  assert.ok(rpcIndex >= 0 && rpcIndex < warmIndex && warmIndex < senderIndex);
+  const fleetIndex = html.indexOf('<h3>Fleet Reservations</h3>');
+  const bonusIndex = html.indexOf('<h3>Bonus Strategy</h3>');
+  const leadIndex = html.indexOf('id="settings-lcfs-lead-time"');
+  assert.ok(rpcIndex >= 0 && rpcIndex < warmIndex && warmIndex < fleetIndex && fleetIndex < leadIndex && leadIndex < bonusIndex);
   assert.match(html, /T-30.*T-10.*T-5/);
   assert.match(renderer, /lcfsLeadTimeSeconds/);
   assert.match(main, /decision\.prepareAtMs/);

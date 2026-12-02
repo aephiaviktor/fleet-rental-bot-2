@@ -2,7 +2,13 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { requireSolanaAddress } from './solana-address.js';
 
-export interface AppSettings {
+export interface SenderSettings {
+  useHeliusSender: boolean;
+  transactionPriorityFeeMicroLamports: number;
+  heliusSenderTipSol: number;
+}
+
+export interface AppSettings extends SenderSettings {
   version: 1;
   aephiaApiKey: string;
   playerProfile: string;
@@ -13,15 +19,20 @@ export interface AppSettings {
   rpcRequestsPerSecond: number;
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
-  useHeliusSender: boolean;
-  transactionPriorityFeeMicroLamports: number;
-  heliusSenderTipSol: number;
   lcfsLeadTimeSeconds: number;
+  bonusSender: SenderSettings;
   /** Retained only to migrate early 0.1.x settings; no longer shown in the UI. */
   walletAddress: string;
   /** Retained only to keep unsigned review compatibility during migration. */
   challengerProfileAddress: string;
 }
+
+const MIN_HELIUS_TIP_SOL = 0.0002;
+const DEFAULT_BONUS_SENDER: SenderSettings = {
+  useHeliusSender: false,
+  transactionPriorityFeeMicroLamports: 1_000,
+  heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
+};
 
 export const DEFAULT_SETTINGS: AppSettings = {
   version: 1,
@@ -32,13 +43,32 @@ export const DEFAULT_SETTINGS: AppSettings = {
   warmUpAddresses: [],
   rpcRequestsPerSecond: 5,
   refreshIntervalSeconds: 60,
-  useHeliusSender: false,
-  transactionPriorityFeeMicroLamports: 1_000,
-  heliusSenderTipSol: 0.0002,
+  ...DEFAULT_BONUS_SENDER,
+  useHeliusSender: true,
   lcfsLeadTimeSeconds: 5,
+  bonusSender: DEFAULT_BONUS_SENDER,
   walletAddress: '',
   challengerProfileAddress: '',
 };
+
+function validateSenderSettings(value: unknown, defaults: SenderSettings, section: string): SenderSettings {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid sender settings for ${section}`);
+  const candidate = value as Partial<SenderSettings>;
+  const transactionPriorityFeeMicroLamports = candidate.transactionPriorityFeeMicroLamports ?? defaults.transactionPriorityFeeMicroLamports;
+  if (!Number.isInteger(transactionPriorityFeeMicroLamports) || transactionPriorityFeeMicroLamports < 1) {
+    throw new Error(`Transaction priority fee for ${section} must be a positive integer`);
+  }
+  const heliusSenderTipSol = candidate.heliusSenderTipSol ?? defaults.heliusSenderTipSol;
+  if (!Number.isFinite(heliusSenderTipSol) || heliusSenderTipSol < 0) {
+    throw new Error(`Helius Sender tip for ${section} must be a non-negative number`);
+  }
+  const useHeliusSender = candidate.useHeliusSender ?? defaults.useHeliusSender;
+  if (typeof useHeliusSender !== 'boolean') throw new Error(`Use Helius Sender for ${section} must be a boolean`);
+  if (useHeliusSender && heliusSenderTipSol < MIN_HELIUS_TIP_SOL) {
+    throw new Error(`Helius Sender tip for ${section} must be at least ${MIN_HELIUS_TIP_SOL} SOL when enabled`);
+  }
+  return { useHeliusSender, transactionPriorityFeeMicroLamports, heliusSenderTipSol };
+}
 
 export function validateSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) throw new Error('Settings must be an object');
@@ -84,19 +114,12 @@ export function validateSettings(value: unknown): AppSettings {
   if (!Number.isInteger(refreshIntervalSeconds) || refreshIntervalSeconds! < 15 || refreshIntervalSeconds! > 3600) {
     throw new Error('Refresh interval must be between 15 and 3600 seconds');
   }
-  const transactionPriorityFeeMicroLamports = candidate.transactionPriorityFeeMicroLamports ?? 1_000;
-  if (!Number.isInteger(transactionPriorityFeeMicroLamports) || transactionPriorityFeeMicroLamports < 1) {
-    throw new Error('Transaction priority fee must be a positive integer');
-  }
-  const heliusSenderTipSol = candidate.heliusSenderTipSol ?? 0.0002;
-  if (!Number.isFinite(heliusSenderTipSol) || heliusSenderTipSol < 0) {
-    throw new Error('Helius Sender tip must be a non-negative number');
-  }
-  const useHeliusSender = candidate.useHeliusSender ?? false;
-  if (typeof useHeliusSender !== 'boolean') throw new Error('Use Helius Sender must be a boolean');
-  if (useHeliusSender && heliusSenderTipSol < 0.0002) {
-    throw new Error('Helius Sender tip must be at least 0.0002 SOL when enabled');
-  }
+  // Keep old files with a tip below the minimum loadable when they omit the legacy switch.
+  const legacyTip = candidate.heliusSenderTipSol;
+  const fleetDefaults = typeof legacyTip === 'number' && legacyTip < MIN_HELIUS_TIP_SOL
+    ? { ...DEFAULT_SETTINGS, useHeliusSender: false } : DEFAULT_SETTINGS;
+  const fleetSender = validateSenderSettings(candidate, fleetDefaults, 'Fleet Reservations');
+  const bonusSender = validateSenderSettings(candidate.bonusSender ?? {}, DEFAULT_BONUS_SENDER, 'Bonus Strategy');
   const configuredLcfsLeadTimeSeconds = candidate.lcfsLeadTimeSeconds ?? 5;
   if (!Number.isInteger(configuredLcfsLeadTimeSeconds) || configuredLcfsLeadTimeSeconds < 0) {
     throw new Error('LCFS lead time must be a non-negative integer number of seconds');
@@ -112,10 +135,9 @@ export function validateSettings(value: unknown): AppSettings {
     warmUpAddresses,
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
-    useHeliusSender,
-    transactionPriorityFeeMicroLamports,
-    heliusSenderTipSol,
+    ...fleetSender,
     lcfsLeadTimeSeconds,
+    bonusSender,
     walletAddress: walletAddress.trim() === '' ? '' : requireSolanaAddress(walletAddress, 'walletAddress'),
     challengerProfileAddress: normalizedProfile,
   };
@@ -124,7 +146,7 @@ export function validateSettings(value: unknown): AppSettings {
 export async function loadSettings(filePath: string): Promise<AppSettings> {
   try { return validateSettings(JSON.parse(await readFile(filePath, 'utf8'))); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...DEFAULT_SETTINGS };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ...DEFAULT_SETTINGS, bonusSender: { ...DEFAULT_BONUS_SENDER } };
     throw error;
   }
 }

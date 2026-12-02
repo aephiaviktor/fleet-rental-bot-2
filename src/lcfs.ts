@@ -11,6 +11,7 @@ import {
   setTransactionMessageLifetimeUsingBlockhash,
   signTransactionMessageWithSigners,
   type Address,
+  type Base64EncodedWireTransaction,
   type Instruction,
   type TransactionSigner,
 } from '@solana/kit';
@@ -565,6 +566,7 @@ export function lcfsFeeInstructions(settings: AppSettings, wallet: Address): Ins
     programAddress: address(COMPUTE_BUDGET_PROGRAM),
     data: u64InstructionData(3, BigInt(settings.transactionPriorityFeeMicroLamports), 1),
   };
+  if (!settings.useHeliusSender) return [computeBudget];
   const tipLamports = lcfsTipLamports(settings);
   const tip: Instruction = {
     programAddress: address(SYSTEM_PROGRAM),
@@ -627,4 +629,11 @@ export async function submitPreparedToHelius(wireTransaction: string): Promise<s
     throw new Error(`Helius Sender failed${payload.error?.code ? ` (${payload.error.code})` : ''}: ${payload.error?.message ?? response.statusText}`);
   }
   return payload.result;
+}
+
+export function submitPreparedTransaction(wire: string, settings: Pick<AppSettings, 'useHeliusSender' | 'rpcUrl'>): Promise<string> {
+  if (settings.useHeliusSender) return submitPreparedToHelius(wire);
+  return createSolanaRpc(settings.rpcUrl).sendTransaction(wire as Base64EncodedWireTransaction, {
+    encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 0n,
+  }).send();
 }

@@ -16,8 +16,10 @@ stored key with `GET https://api.aephia.com/token/validate`; only HTTP 204 unloc
 Missing, rejected, unreadable, or temporarily unverifiable access blocks functional IPC and
 pauses automated bidding. The key is revalidated every five minutes and checked before submission.
 
-Helius Sender settings include enable/disable, transaction priority fee in microLamports/CU,
-Sender tip in SOL, and the LCFS lead time (five seconds by default). The RPC Usage view records
+Fleet Reservations and Bonus Strategy have independent Helius Sender toggles, transaction priority
+fees in microLamports/CU, and Sender tips in SOL. Helius Sender defaults to on for Fleet Reservations
+and off for Bonus Strategy. Fleet Reservations also has the LCFS lead time (five seconds by default).
+The RPC Usage view records
 actual wire attempts in the shared database and reports UTC-day totals by instance, safe RPC
 method name, provider, and retry count without storing URLs, keys, parameters, wallets, or
 transaction payloads. Every data column can be shown or hidden from the left sidebar. The default-visible **Ending In** column shows the active rental countdown as whole days and hours, and **LCFS** is also visible by default. A fleet row is eligible
@@ -36,7 +38,8 @@ The **Demand · last period** column automatically counts distinct wallets with
 successful bids during the full last completed reservation period. Select a count
 to see the exact window and transaction links.
 They report incomplete history and RPC failures separately from a verified zero.
-FCFS is saved per Player Profile and uses the signing wallet and Helius Sender.
+FCFS is saved per Player Profile and uses the signing wallet. When Helius Sender is off for
+Bonus Strategy, FCFS submits through the configured RPC without a Sender tip.
 For fleets also in Fleet Reservations, FCFS checks that the fleet is enabled and safe.
 
 FCFS checks only enabled fleets, batching those due in the same cycle. It checks a newly

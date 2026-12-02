@@ -1,44 +1,89 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { address } from '@solana/kit';
+import { lcfsFeeInstructions, submitPreparedTransaction } from '../src/lcfs.js';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 
-test('basic Helius Sender settings use Fleet Rental Bot 1 normal-send defaults', () => {
-  assert.equal(DEFAULT_SETTINGS.useHeliusSender, false);
+test('Helius Sender defaults on for Fleet Reservations and off for Bonus Strategy', () => {
+  assert.equal(DEFAULT_SETTINGS.useHeliusSender, true);
   assert.equal(DEFAULT_SETTINGS.transactionPriorityFeeMicroLamports, 1_000);
   assert.equal(DEFAULT_SETTINGS.heliusSenderTipSol, 0.0002);
+  assert.deepEqual(DEFAULT_SETTINGS.bonusSender, {
+    useHeliusSender: false, transactionPriorityFeeMicroLamports: 1_000, heliusSenderTipSol: 0.0002,
+  });
   assert.equal('aggressiveSendIntervalMs' in DEFAULT_SETTINGS, false);
   assert.equal('heliusPriorityFeeMaxMicroLamports' in DEFAULT_SETTINGS, false);
 });
 
-test('legacy settings default the newly added basic Helius Sender controls', () => {
+test('legacy settings preserve Fleet Reservations preferences and default Bonus Strategy to direct RPC', () => {
   const legacy = { ...DEFAULT_SETTINGS } as Record<string, unknown>;
   delete legacy.useHeliusSender;
   delete legacy.transactionPriorityFeeMicroLamports;
   delete legacy.heliusSenderTipSol;
+  delete legacy.bonusSender;
   const migrated = validateSettings(legacy);
-  assert.equal(migrated.useHeliusSender, false);
+  assert.equal(migrated.useHeliusSender, true);
   assert.equal(migrated.transactionPriorityFeeMicroLamports, 1_000);
   assert.equal(migrated.heliusSenderTipSol, 0.0002);
+  assert.deepEqual(migrated.bonusSender, DEFAULT_SETTINGS.bonusSender);
+  assert.equal(validateSettings({ ...legacy, useHeliusSender: false }).useHeliusSender, false);
+  assert.equal(validateSettings({ ...legacy, heliusSenderTipSol: 0.0001 }).useHeliusSender, false);
 });
 
-test('basic Helius Sender settings validate priority fee and minimum tip', () => {
+test('each sender validates and retains its own priority fee and tip', () => {
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, transactionPriorityFeeMicroLamports: 1.5 }), /Transaction priority fee/);
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: true, heliusSenderTipSol: 0.0001 }), /at least 0.0002 SOL/);
   assert.equal(validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: false, heliusSenderTipSol: 0.0001 }).heliusSenderTipSol, 0.0001);
+  const bonusSender = { useHeliusSender: false, transactionPriorityFeeMicroLamports: 2500, heliusSenderTipSol: 0.0001 };
+  const settings = validateSettings({ ...DEFAULT_SETTINGS, bonusSender });
+  assert.equal(settings.useHeliusSender, true);
+  assert.equal(settings.transactionPriorityFeeMicroLamports, 1_000);
+  assert.deepEqual(settings.bonusSender, bonusSender);
+  assert.throws(() => validateSettings({ ...settings, bonusSender: { ...bonusSender, useHeliusSender: true } }), /tip for Bonus Strategy/);
 });
 
-test('Settings UI exposes the Fleet Rental Bot 1 Helius Sender controls', async () => {
+test('Settings UI exposes independent sender controls in the two strategy sections', async () => {
   const [html, renderer] = await Promise.all([
     readFile(new URL('../../ui/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../../ui/app.js', import.meta.url), 'utf8'),
   ]);
-  for (const id of [
-    'settings-use-helius-sender',
-    'settings-transaction-priority-fee',
-    'settings-helius-sender-tip',
-  ]) assert.match(html, new RegExp(`id="${id}"`));
+  const fleet = html.indexOf('<h3>Fleet Reservations</h3>');
+  const bonus = html.indexOf('<h3>Bonus Strategy</h3>', fleet);
+  assert.ok(fleet >= 0 && bonus > fleet);
+  for (const name of ['use-helius-sender', 'transaction-priority-fee', 'helius-sender-tip']) {
+    assert.match(html.slice(fleet, bonus), new RegExp(`id="settings-${name}"`));
+    assert.match(html.slice(bonus), new RegExp(`id="settings-bonus-${name}"`));
+  }
   assert.match(renderer, /useHeliusSender/);
   assert.match(renderer, /heliusSenderTipSol/);
   assert.doesNotMatch(html, /settings-aggressive-send-interval|settings-helius-priority-fee-max/);
+});
+
+test('FCFS can use the configured RPC, with priority fee and no Helius tip', async () => {
+  const wallet = address('FiELMQBWWxRtv78dQQcpD2McCsrRZMhgbXETrH1EyMk7');
+  const rpcUrl = 'https://rpc.example.test';
+  const settings = { ...DEFAULT_SETTINGS, rpcUrl, ...DEFAULT_SETTINGS.bonusSender, transactionPriorityFeeMicroLamports: 2500 };
+  const helius = { ...settings, useHeliusSender: true };
+  const directFees = lcfsFeeInstructions(settings, wallet);
+  assert.equal(directFees.length, 1);
+  assert.equal(Buffer.from(directFees[0].data!).readBigUInt64LE(1), 2500n);
+  assert.equal(lcfsFeeInstructions(helius, wallet).length, 2);
+
+  const signature = '1'.repeat(64);
+  const calls: { url: string; payload: { method: string; params: [string, { skipPreflight?: boolean }] } }[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const payload = JSON.parse(String(init?.body));
+    calls.push({ url: String(input), payload });
+    return Response.json({ jsonrpc: '2.0', id: payload.id, result: signature });
+  };
+  try {
+    assert.equal(await submitPreparedTransaction('AA==', settings), signature);
+    assert.equal(await submitPreparedTransaction('AA==', helius), signature);
+    assert.deepEqual(calls.map(call => new URL(call.url).origin), [rpcUrl, 'https://sender.helius-rpc.com']);
+    assert.deepEqual(calls.map(call => call.payload.method), ['sendTransaction', 'sendTransaction']);
+    assert.notEqual(calls[0].payload.params[1].skipPreflight, true);
+    assert.equal(calls[1].payload.params[1].skipPreflight, true);
+  } finally { globalThis.fetch = originalFetch; }
 });

@@ -26,6 +26,7 @@ test('market scan verifies faction and active rentals while FCFS polling stays f
   const active = await rentalSdk().deriveActiveRental(activeContract);
   const expired = await rentalSdk().deriveActiveRental(expiredContract);
   const oniActive = await rentalSdk().deriveActiveRental(offFactionContract);
+  const oniQueued = await rentalSdk().deriveQueuedRental(offFactionContract);
   const configAddress = await rentalSdk().deriveConfig();
   const now = 1_800_000_000;
   const end = now + 2 * 86_400;
@@ -38,10 +39,10 @@ test('market scan verifies faction and active rentals while FCFS polling stays f
     weightMultiplier: 1.5, maxWeight: 5, captureRateBps: 10_500, atlasPerPoint: 100, contestedMultiplierMaxBps: 465,
     rentalsCompleted: 0, lookupTable: empty, createdAt: 0, updatedAt: 0, staleDiscountPerDayBps: 0, bonusMultiplierBps: 100,
   });
-  const rentalBytes = (contract: Address, endTime: number) => getRentalStateEncoder().encode({
+  const rentalBytes = (contract: Address, endTime: number, status: number = RentalStatus.Active) => getRentalStateEncoder().encode({
     version: 2, bump: 255, borrower: idleContract, borrowerState: idleContract, borrowerProfile: idleContract, contract,
     rate: 400_000_000_000, lastPayment: 0, escrow: 0, startTime: now - 86_400, endTime, serviceFee: 0, feeBps: 0,
-    referrer: null, discountBps: 0, bidPoints: 0, bidAtlas: 0, cancelDelayMin: 0, status: RentalStatus.Active, updatedAt: 0, createdAt: 0,
+    referrer: null, discountBps: 0, bidPoints: 0, bidAtlas: 0, cancelDelayMin: 0, status, updatedAt: 0, createdAt: 0,
   });
   const fleetDecoder = getFleetDecoder();
   assert.ok('fixedSize' in fleetDecoder);
@@ -53,11 +54,12 @@ test('market scan verifies faction and active rentals while FCFS polling stays f
   const account = (bytes: ArrayLike<number>, owner = NEXT_GEN_SRSLY_PROGRAM_ID) => ({
     data: [Buffer.from(bytes).toString('base64'), 'base64'], owner, executable: false, lamports: 1,
   });
-  const listed = (pubkey: Address, activeRental: Address, toClose = false, reservationsDisabled = false, fleetAddress = fleet as Address) => ({
+  const listed = (pubkey: Address, activeRental: Address, toClose = false, reservationsDisabled = false,
+    fleetAddress = fleet as Address, queuedRental = empty as Address) => ({
     pubkey, account: account(getContractStateEncoder().encode({
       version: 2, bump: 255, toClose, rate: 400_000_000_000, durationMinSeconds: 3600, durationMaxSeconds: 2_073_600,
       cancelDelayMin: 3600, weight: 1, reservationsDisabled, owner: empty, fleet: fleetAddress, gameId: empty, ownerProfile: empty,
-      activeRental, queuedRental: empty, delegate: null, thread: empty, trigger: { __kind: 'Immediate', jitter: 0 },
+      activeRental, queuedRental, delegate: null, thread: empty, trigger: { __kind: 'Immediate', jitter: 0 },
       managedTokenAccount: empty, totalEarned: 0, ownerClaimable: 0, feeClaimable: 0,
       contestedThreshold: 0, contestedCount: 0, createdAt: 0, updatedAt: 0, staleDiscountMaxBps: 0, staleSince: 0,
     })),
@@ -65,12 +67,13 @@ test('market scan verifies faction and active rentals while FCFS polling stays f
   const listings = [
     listed(activeContract, active), listed(idleContract, empty), listed(expiredContract, expired),
     listed(closedContract, active, true), listed(disabledContract, active, false, true),
-    listed(offFactionContract, oniActive, false, false, offFactionFleet),
+    listed(offFactionContract, oniActive, false, false, offFactionFleet, oniQueued),
     listed(unknownFactionContract, empty, false, false, empty),
   ];
   const accounts = new Map<Address, ReturnType<typeof account>>([
     [configAddress, account(configBytes)], [clock, account(clockBytes, empty)], [active, account(rentalBytes(activeContract, end))],
     [expired, account(rentalBytes(expiredContract, now - 10))], [oniActive, account(rentalBytes(offFactionContract, end))],
+    [oniQueued, account(rentalBytes(offFactionContract, end, RentalStatus.Queued))],
     [fleet, account(fleetBytes(1, 'Market Scout'), MAINNET_SAGE_PROGRAM)],
     [offFactionFleet, account(fleetBytes(2, 'ONI Scout'), MAINNET_SAGE_PROGRAM)],
     ...listings.map(listing => [listing.pubkey, listing.account] as const),
@@ -91,15 +94,20 @@ test('market scan verifies faction and active rentals while FCFS polling stays f
   };
   try {
     const rpcUrl = 'https://rpc.example.test';
-    const rows = await discoverBonusMarket(rpcUrl, 'MUD');
+    const owner = { playerProfile: idleContract, walletAddress: '' };
+    const rows = await discoverBonusMarket(rpcUrl, 'MUD', owner);
     assert.deepEqual(rows.map(row => row.contractAddress), [activeContract]);
+    assert.equal(rows[0].position, 'empty');
     assert.deepEqual(rows.map(row => row.fleetName), ['Market Scout']);
     assert.deepEqual(rows.map(row => row.bidAtlas), [4000]);
     assert.deepEqual(rows.map(row => row.endsAtMs), [end * 1000]);
     assert.ok(rows.every(row => row.minimumSeconds === 3600 && row.demand.contractAddress === row.contractAddress));
     assert.deepEqual(calls.sort(), ['getAccountInfo', 'getAccountInfo', 'getMultipleAccounts', 'getMultipleAccounts', 'getProgramAccounts']);
-    assert.deepEqual((await discoverBonusMarket(rpcUrl, 'ONI')).map(row => row.contractAddress), [offFactionContract]);
-    assert.deepEqual(await discoverBonusMarket(rpcUrl, 'USTUR'), []);
+    const oni = await discoverBonusMarket(rpcUrl, 'ONI', owner);
+    assert.deepEqual(oni.map(row => [row.contractAddress, row.position]), [[offFactionContract, 'ours']]);
+    const otherOwner = { playerProfile: activeContract, walletAddress: '' };
+    assert.equal((await discoverBonusMarket(rpcUrl, 'ONI', otherOwner))[0].position, 'other');
+    assert.deepEqual(await discoverBonusMarket(rpcUrl, 'USTUR', owner), []);
     const polled = await pollBonusFleets([activeContract, offFactionContract, unknownFactionContract], rpcUrl, 'MUD');
     assert.deepEqual([...polled.fleets.keys()], [activeContract]);
     assert.deepEqual([...polled.outsideFaction], [offFactionContract]);

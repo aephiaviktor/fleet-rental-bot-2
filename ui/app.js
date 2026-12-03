@@ -128,17 +128,28 @@ function renderSenderSettings(settings) {
   $('settings-bonus-use-helius-sender').checked = settings.bonusSender.useHeliusSender;
   $('settings-bonus-transaction-priority-fee').value = settings.bonusSender.transactionPriorityFeeMicroLamports;
   $('settings-bonus-helius-sender-tip').value = settings.bonusSender.heliusSenderTipSol;
+  for (const prefix of ['settings-', 'settings-bonus-']) updateSenderTipVisibility(prefix);
 }
-function readSenderSettings(prefix) {
+function updateSenderTipVisibility(prefix) {
+  const enabled = $(prefix + 'use-helius-sender').checked;
+  const tip = $(prefix + 'helius-sender-tip');
+  tip.closest('label').hidden = !enabled;
+  tip.disabled = !enabled;
+}
+for (const prefix of ['settings-', 'settings-bonus-']) {
+  $(prefix + 'use-helius-sender').onchange = () => updateSenderTipVisibility(prefix);
+}
+function readSenderSettings(prefix, previous) {
+  const useHeliusSender = $(prefix + 'use-helius-sender').checked;
   return {
-    useHeliusSender: $(prefix + 'use-helius-sender').checked,
+    useHeliusSender,
     transactionPriorityFeeMicroLamports: Number($(prefix + 'transaction-priority-fee').value),
-    heliusSenderTipSol: Number($(prefix + 'helius-sender-tip').value),
+    heliusSenderTipSol: useHeliusSender ? Number($(prefix + 'helius-sender-tip').value) : previous.heliusSenderTipSol,
   };
 }
 async function bootUnlocked(b){if(S.unlocked){hideAephiaGate();return}const[w,s,cached]=await Promise.all([window.fleetRentalBot.loadWatchlist(),window.fleetRentalBot.loadSettings(),window.fleetRentalBot.loadCachedWatchlist()]);S.document=w.document;S.columns=w.columns;S.settings=s;S.live=new Map(cached.map(x=>[x.id,x]));S.appVersion=b.version;S.unlocked=true;hideAephiaGate();$('version').textContent=`v${b.version}`;$('mode').textContent=s.useHeliusSender?'LCFS READY':'MONITORING';$('settings-api-key').value='';$('settings-api-key').placeholder=s.secureSettingsStatus?.aephiaApiKey?'Stored securely — enter a new value to replace':'Enter Aephia API key';$('aephia-key-status').textContent='Valid and stored securely';$('settings-hot-wallet-secret').value='';$('settings-hot-wallet-secret').placeholder=s.secureSettingsStatus?.hotWalletSecret?'Stored securely — enter a new value to replace':'Enter hot wallet secret';$('hot-wallet-secret-status').textContent=s.secureSettingsStatus?.hotWalletSecret?'Stored securely':'No wallet stored';$('remove-hot-wallet').disabled=!s.secureSettingsStatus?.hotWalletSecret;$('settings-profile').value=s.playerProfile||'';$('settings-rpc').value=s.rpcUrl;$('settings-warm-up-addresses').value=(s.warmUpAddresses||[]).join(', ');$('settings-rpc-rate').value=s.rpcRequestsPerSecond;renderSenderSettings(s);$('settings-lcfs-lead-time').value=s.lcfsLeadTimeSeconds;applySensitiveVisibility();renderHotWalletAddress();void loadLimiterStatus();void loadPlayerFaction();columns();render();void refreshLcfsOutcomes();scheduleCountdownRender();void refreshFunding();void scheduleHistoryRefresh();void checkForUpdates();if(S.document.entries.length)void refresh().catch(e=>{$('save-state').textContent=e.message||'Refresh unavailable';void scheduleCachedRefreshes()});else void scheduleCachedRefreshes()}
 async function boot(){const b=await window.fleetRentalBot.getBootstrap();S.appVersion=b.version;$('version').textContent=`v${b.version}`;showAephiaGate({status:'checking',message:'Checking stored Aephia access…'});const access=await window.fleetRentalBot.getAephiaAccessStatus();if(access.status==='valid')await bootUnlocked(b);else showAephiaGate(access)}
-$('aephia-unlock-form').onsubmit=async event=>{event.preventDefault();const key=$('aephia-unlock-key').value.trim();showAephiaGate({status:'checking',message:'Verifying Aephia API key…'});try{const access=await window.fleetRentalBot.verifyAephiaApiKey(key);if(access.status==='valid'){$('aephia-unlock-key').value='';await bootUnlocked(await window.fleetRentalBot.getBootstrap())}else showAephiaGate(access)}catch(error){showAephiaGate({status:'temporary_error',message:error?.message||'Aephia verification failed. Retry.'})}};window.fleetRentalBot.onAephiaAccessStatus?.(access=>{if(access.status==='valid'&&S.unlocked)hideAephiaGate();else if(['missing','invalid','temporary_error'].includes(access.status))showAephiaGate(access)});$('hide-sensitive-data').onchange=e=>{S.rpcUrlHidden=e.target.checked;applySensitiveVisibility()};$('remove-hot-wallet').onclick=async()=>{if(!confirm('Remove the securely stored hot wallet from this instance?'))return;const result=await window.fleetRentalBot.removeHotWallet();S.settings={...S.settings,hotWalletAddress:'',secureSettingsStatus:{...S.settings.secureSettingsStatus,...result.secureSettingsStatus}};$('settings-hot-wallet-secret').value='';$('settings-hot-wallet-secret').placeholder='Enter hot wallet secret';$('hot-wallet-secret-status').textContent='No wallet stored';$('remove-hot-wallet').disabled=true;renderHotWalletAddress();applySensitiveVisibility();renderBonusStrategy()};$('add-rule-row-btn').onclick=addRow;$('sidebar-toggle').onclick=()=>{const collapsed=$('app-shell').classList.toggle('nav-collapsed');$('sidebar-toggle').textContent=collapsed?'>':'<';$('sidebar-toggle').setAttribute('aria-label',collapsed?'Expand sidebar':'Collapse sidebar')};$('open-settings').onclick=async()=>{setDrawer(true);await loadLimiterStatus()};$('close-settings').onclick=()=>setDrawer(false);$('settings-overlay').onclick=e=>{if(e.target===$('settings-overlay'))setDrawer(false)};$('open-rpc-usage').onclick=()=>{$('rpc-usage-modal').hidden=false;void loadRpcUsage()};$('close-rpc-usage').onclick=()=>$('rpc-usage-modal').hidden=true;$('rpc-usage-modal').onclick=e=>{if(e.target===$('rpc-usage-modal'))$('rpc-usage-modal').hidden=true};$('rpc-usage-date').onchange=()=>void loadRpcUsage($('rpc-usage-date').value);$('rpc-usage-instance').onchange=()=>{populateRpcMethods();renderRpcUsage()};$('rpc-usage-method').onchange=renderRpcUsage;$('settings-form').onsubmit=async ev=>{ev.preventDefault();$('settings-save-state').textContent='Saving…';const nextSettings={...S.settings,version:1,aephiaApiKey:$('settings-api-key').value.trim(),hotWalletSecret:$('settings-hot-wallet-secret').value.trim(),playerProfile:$('settings-profile').value.trim(),challengerProfileAddress:$('settings-profile').value.trim(),useRpcLimiter:false,rpcUrl:$('settings-rpc').value.trim(),warmUpAddresses:$('settings-warm-up-addresses').value,rpcRequestsPerSecond:Number($('settings-rpc-rate').value),refreshIntervalSeconds:60,...readSenderSettings('settings-'),bonusSender:readSenderSettings('settings-bonus-'),lcfsLeadTimeSeconds:Number($('settings-lcfs-lead-time').value)};try{const result=await window.fleetRentalBot.saveSettings(nextSettings);S.settings={...nextSettings,aephiaApiKey:'',hotWalletSecret:'',hotWalletAddress:result.hotWalletAddress,secureSettingsStatus:result.secureSettingsStatus};$('settings-hot-wallet-secret').value='';$('settings-hot-wallet-secret').placeholder=result.secureSettingsStatus?.hotWalletSecret?'Stored securely — enter a new value to replace':'Enter hot wallet secret';$('hot-wallet-secret-status').textContent=result.secureSettingsStatus?.hotWalletSecret?'Stored securely':'No wallet stored';$('remove-hot-wallet').disabled=!result.secureSettingsStatus?.hotWalletSecret;renderHotWalletAddress();applySensitiveVisibility();$('mode').textContent=S.settings.useHeliusSender?'LCFS READY':'MONITORING';$('settings-save-state').textContent='Saved';for(const timer of S.timers.values())clearTimeout(timer);S.timers.clear();setDrawer(false);if(!$('bonus-panel').hidden)void showBonusStrategy();if(!$('earnings-panel').hidden)void showAtlasEarnings(true,true);await Promise.all([loadPlayerFaction(),refresh(),loadLimiterStatus()])}catch(e){$('settings-save-state').textContent=e.message||'Save failed'}};$('review-close').onclick=$('review-done').onclick=()=>$('review-dialog').close();$('simulate-button').onclick=simulate;$('update-btn').onclick=()=>void checkForUpdates(true);$('update-close-btn').onclick=$('update-cancel-btn').onclick=()=>setUpdateModal(false);$('update-modal').onclick=event=>{if(event.target===$('update-modal'))setUpdateModal(false)};$('update-confirm-btn').onclick=()=>void installUpdate();window.fleetRentalBot.onUpdateProgress?.(progress=>{if(progress?.message)$('update-message').textContent=progress.message});function renderLcfsOutcomes(){const note=$('lcfs-outcome-note');if(!note)return;const lines=RulesDisplay.lcfsOutcomeLines(S.document?.entries||[],S.lcfsAttempts||[],S.live,Date.now());note.textContent=lines.join('\n');note.hidden=lines.length===0}
+$('aephia-unlock-form').onsubmit=async event=>{event.preventDefault();const key=$('aephia-unlock-key').value.trim();showAephiaGate({status:'checking',message:'Verifying Aephia API key…'});try{const access=await window.fleetRentalBot.verifyAephiaApiKey(key);if(access.status==='valid'){$('aephia-unlock-key').value='';await bootUnlocked(await window.fleetRentalBot.getBootstrap())}else showAephiaGate(access)}catch(error){showAephiaGate({status:'temporary_error',message:error?.message||'Aephia verification failed. Retry.'})}};window.fleetRentalBot.onAephiaAccessStatus?.(access=>{if(access.status==='valid'&&S.unlocked)hideAephiaGate();else if(['missing','invalid','temporary_error'].includes(access.status))showAephiaGate(access)});$('hide-sensitive-data').onchange=e=>{S.rpcUrlHidden=e.target.checked;applySensitiveVisibility()};$('remove-hot-wallet').onclick=async()=>{if(!confirm('Remove the securely stored hot wallet from this instance?'))return;const result=await window.fleetRentalBot.removeHotWallet();S.settings={...S.settings,hotWalletAddress:'',secureSettingsStatus:{...S.settings.secureSettingsStatus,...result.secureSettingsStatus}};$('settings-hot-wallet-secret').value='';$('settings-hot-wallet-secret').placeholder='Enter hot wallet secret';$('hot-wallet-secret-status').textContent='No wallet stored';$('remove-hot-wallet').disabled=true;renderHotWalletAddress();applySensitiveVisibility();renderBonusStrategy()};$('add-rule-row-btn').onclick=addRow;$('sidebar-toggle').onclick=()=>{const collapsed=$('app-shell').classList.toggle('nav-collapsed');$('sidebar-toggle').textContent=collapsed?'>':'<';$('sidebar-toggle').setAttribute('aria-label',collapsed?'Expand sidebar':'Collapse sidebar')};$('open-settings').onclick=async()=>{setDrawer(true);await loadLimiterStatus()};$('close-settings').onclick=()=>setDrawer(false);$('settings-overlay').onclick=e=>{if(e.target===$('settings-overlay'))setDrawer(false)};$('open-rpc-usage').onclick=()=>{$('rpc-usage-modal').hidden=false;void loadRpcUsage()};$('close-rpc-usage').onclick=()=>$('rpc-usage-modal').hidden=true;$('rpc-usage-modal').onclick=e=>{if(e.target===$('rpc-usage-modal'))$('rpc-usage-modal').hidden=true};$('rpc-usage-date').onchange=()=>void loadRpcUsage($('rpc-usage-date').value);$('rpc-usage-instance').onchange=()=>{populateRpcMethods();renderRpcUsage()};$('rpc-usage-method').onchange=renderRpcUsage;$('settings-form').onsubmit=async ev=>{ev.preventDefault();$('settings-save-state').textContent='Saving…';const nextSettings={...S.settings,version:1,aephiaApiKey:$('settings-api-key').value.trim(),hotWalletSecret:$('settings-hot-wallet-secret').value.trim(),playerProfile:$('settings-profile').value.trim(),challengerProfileAddress:$('settings-profile').value.trim(),useRpcLimiter:false,rpcUrl:$('settings-rpc').value.trim(),warmUpAddresses:$('settings-warm-up-addresses').value,rpcRequestsPerSecond:Number($('settings-rpc-rate').value),refreshIntervalSeconds:60,...readSenderSettings('settings-',S.settings),bonusSender:readSenderSettings('settings-bonus-',S.settings.bonusSender),lcfsLeadTimeSeconds:Number($('settings-lcfs-lead-time').value)};try{const result=await window.fleetRentalBot.saveSettings(nextSettings);S.settings={...nextSettings,aephiaApiKey:'',hotWalletSecret:'',hotWalletAddress:result.hotWalletAddress,secureSettingsStatus:result.secureSettingsStatus};$('settings-hot-wallet-secret').value='';$('settings-hot-wallet-secret').placeholder=result.secureSettingsStatus?.hotWalletSecret?'Stored securely — enter a new value to replace':'Enter hot wallet secret';$('hot-wallet-secret-status').textContent=result.secureSettingsStatus?.hotWalletSecret?'Stored securely':'No wallet stored';$('remove-hot-wallet').disabled=!result.secureSettingsStatus?.hotWalletSecret;renderHotWalletAddress();applySensitiveVisibility();$('mode').textContent=S.settings.useHeliusSender?'LCFS READY':'MONITORING';$('settings-save-state').textContent='Saved';for(const timer of S.timers.values())clearTimeout(timer);S.timers.clear();setDrawer(false);if(!$('bonus-panel').hidden)void showBonusStrategy();if(!$('earnings-panel').hidden)void showAtlasEarnings(true,true);await Promise.all([loadPlayerFaction(),refresh(),loadLimiterStatus()])}catch(e){$('settings-save-state').textContent=e.message||'Save failed'}};$('review-close').onclick=$('review-done').onclick=()=>$('review-dialog').close();$('simulate-button').onclick=simulate;$('update-btn').onclick=()=>void checkForUpdates(true);$('update-close-btn').onclick=$('update-cancel-btn').onclick=()=>setUpdateModal(false);$('update-modal').onclick=event=>{if(event.target===$('update-modal'))setUpdateModal(false)};$('update-confirm-btn').onclick=()=>void installUpdate();window.fleetRentalBot.onUpdateProgress?.(progress=>{if(progress?.message)$('update-message').textContent=progress.message});function renderLcfsOutcomes(){const note=$('lcfs-outcome-note');if(!note)return;const lines=RulesDisplay.lcfsOutcomeLines(S.document?.entries||[],S.lcfsAttempts||[],S.live,Date.now());note.textContent=lines.join('\n');note.hidden=lines.length===0}
 async function refreshLcfsOutcomes(){try{S.lcfsAttempts=await window.fleetRentalBot.getLcfsState()}catch{S.lcfsAttempts=[]}renderLcfsOutcomes()}
 window.fleetRentalBot.onLcfsStatus?.(event=>{$('save-state').textContent=`LCFS ${event.status}: ${event.detail}`;void refreshLcfsOutcomes()});boot().catch(e=>{$('mode').textContent='STARTUP ERROR';$('mode').title=e.message});
 $('rental-rules-body').addEventListener('focusout',()=>setTimeout(()=>{if(S.renderPending)render()},0));
@@ -313,11 +324,13 @@ function activeBonusListings(market, configuration, report) {
   const armed = new Set(configuration.rules.filter(rule => rule.fcfs).map(rule => rule.contractAddress));
   const now = Date.now();
   return (market?.rows ?? []).map(listing => {
-    const status = armed.has(listing.contractAddress) ? report?.rows[listing.contractAddress] : null;
-    const live = status?.endsAtMs === listing.endsAtMs ? status : null;
-    const quote = live?.checkedAtMs >= market.fetchedAtMs ? live : null;
+    const check = armed.has(listing.contractAddress) ? report?.rows[listing.contractAddress] : null;
+    const live = check?.endsAtMs === listing.endsAtMs ? check : null;
+    const latest = live?.checkedAtMs >= market.fetchedAtMs ? live : null;
     return {
-      listing, live, quote, rate: quote?.rate ?? listing.rate,
+      listing, check, outcome: live ?? (check?.endsAtMs === undefined ? check : null),
+      position: latest?.position ?? listing.position,
+      quote: latest, rate: latest?.rate ?? listing.rate,
       ends: listing.endsAtMs,
     };
   }).filter(({ rate, ends }) => rate >= configuration.minimumRateAtlasPerDay && ends > now);
@@ -351,26 +364,30 @@ function renderBonusStrategy(force = false) {
   const rules = new Map(configuration.rules.map(rule => [rule.contractAddress, rule]));
   const watched = new Map((S.document?.entries ?? []).map(entry => [entry.contractAddress, entry]));
   const demandRun = bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === S.settings?.rpcUrl ? bonusDemandRequest : null;
-  const rows = activeBonusListings(market, configuration, report).map(({ listing, live, quote, rate, ends }) => {
+  const rows = activeBonusListings(market, configuration, report).map(({ listing, check, outcome, position, quote, rate, ends }) => {
     const { contractAddress } = listing;
     const entry = watched.get(contractAddress);
     const result = entry && S.live.get(entry.id);
     const snapshot = result?.ok && result.row.entry.contractAddress === contractAddress ? result.row.snapshot : null;
     const rule = rules.get(contractAddress) ?? { contractAddress, fcfs: false, maximumBidAtlas: 0 };
     const duration = quote?.minimumSeconds ?? listing.minimumSeconds;
-    const nextBid = quote ? quote.bidAtlas : listing.bidAtlas;
+    const nextBid = quote?.bidAtlas ?? listing.bidAtlas;
     const estimate = nextBid == null || rate == null || duration == null ? null : nextBid + rate * duration / 86400;
     const legacyOrphan = rule.fcfs && !entry && !rule.market;
-    const detail = rule.fcfs && entry?.enabled === false ? 'Fleet paused'
+    const paused = rule.fcfs && entry?.enabled === false ? 'Fleet paused'
       : rule.fcfs && entry?.canSafelyOperate === false ? 'Fleet marked unsafe'
-      : legacyOrphan ? 'Enable FCFS here to resume' : live?.detail || 'Reservation available';
+      : legacyOrphan ? 'Enable FCFS here to resume' : null;
+    const positionLabel = position === 'ours' ? 'Our bid is holding'
+      : position === 'other' ? 'Other bid is holding' : 'Reservation available';
+    const fcfsDetail = paused || !outcome?.detail || [positionLabel, 'Our bid is holding'].includes(outcome.detail)
+      ? null : outcome.detail;
     const pending = demandRun?.pending.has(contractAddress);
     const proof = pending ? null : scan.demand.get(contractAddress)?.diagnostic;
     return {
-      contractAddress, rule, live,
+      contractAddress, rule, position, outcome, fcfsDetail, nextCheckAtMs: paused ? null : check?.nextCheckAtMs,
       name: snapshot?.fleetName || listing?.fleetName || entry?.label || contractAddress,
-      rate, ends, duration, openingBid: rate, nextBid, requiredAtlas: quote ? quote.requiredAtlas : estimate,
-      maximumBidAtlas: rule.maximumBidAtlas, fcfsEnabled: rule.fcfs && !legacyOrphan, detail, pending, proof,
+      rate, ends, duration, openingBid: rate, nextBid, requiredAtlas: quote?.requiredAtlas ?? estimate,
+      maximumBidAtlas: rule.maximumBidAtlas, fcfsEnabled: rule.fcfs && !legacyOrphan, detail: paused ?? positionLabel, pending, proof,
       wallets: proof?.status === 'verified' ? proof.wallets : null,
     };
   });
@@ -386,8 +403,8 @@ function renderBonusStrategy(force = false) {
     || compareBonusValues(a.duration, b.duration)
     || compareBonusValues(a.rate, b.rate, 'descending')
     || a.name.localeCompare(b.name));
-  for (const { contractAddress, rule, live, name, rate, duration, ends, openingBid, nextBid, requiredAtlas,
-    maximumBidAtlas, fcfsEnabled, detail, pending, proof } of rows) {
+  for (const { contractAddress, rule, position, outcome, fcfsDetail, nextCheckAtMs, name, rate, duration, ends,
+    openingBid, nextBid, requiredAtlas, maximumBidAtlas, fcfsEnabled, detail, pending, proof } of rows) {
     const tr = el('tr');
     const fleet = el('td', name);
     fleet.title = contractAddress;
@@ -414,8 +431,16 @@ function renderBonusStrategy(force = false) {
     fcfs.setAttribute('aria-label', `FCFS for ${name}`);
     fcfs.onchange = () => void saveBonusRule({ ...rule, fcfs: fcfs.checked, market: true });
     fcfsCell.append(fcfs);
-    const status = el('td', detail, live?.status === 'warning' ? 'funding-unknown' : live?.status === 'submitted' ? 'funding-ready' : '');
-    if (live?.checkedAtMs) status.title = `Last FCFS check · ${RulesDisplay.utc(live.checkedAtMs)}`;
+    const status = el('td');
+    status.append(el('div', detail, position === 'ours' && detail === 'Our bid is holding' ? 'funding-ready' : ''));
+    if (outcome?.checkedAtMs) status.title = `Last FCFS check · ${RulesDisplay.utc(outcome.checkedAtMs)}`;
+    if (fcfsDetail) status.append(el('small', fcfsDetail, outcome.status === 'warning' ? 'funding-unknown' : ''));
+    if (nextCheckAtMs) {
+      const remaining = nextCheckAtMs - Date.now();
+      const next = el('small', remaining > 0 ? `Next FCFS check in ${heldTime(remaining)}` : 'FCFS check due');
+      next.title = RulesDisplay.utc(nextCheckAtMs);
+      status.append(next);
+    }
     const demandCell = el('td', pending ? 'Loading…' : proof ? null : '—');
     if (proof) {
       const diagnostic = el('button', bonusDemandLabel(proof), 'bonus-demand-result');

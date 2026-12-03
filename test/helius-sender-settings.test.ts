@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { address } from '@solana/kit';
 import { lcfsFeeInstructions, submitPreparedTransaction } from '../src/lcfs.js';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
@@ -58,6 +59,33 @@ test('Settings UI exposes independent sender controls in the two strategy sectio
   assert.match(renderer, /useHeliusSender/);
   assert.match(renderer, /heliusSenderTipSol/);
   assert.doesNotMatch(html, /settings-aggressive-send-interval|settings-helius-priority-fee-max/);
+
+  const controls = new Map<string, {
+    checked: boolean; value: string; disabled: boolean; label: { hidden: boolean }; closest: () => { hidden: boolean }; onchange?: () => void;
+  }>();
+  const control = (id: string) => {
+    if (!controls.has(id)) {
+      const label = { hidden: false };
+      controls.set(id, { checked: false, value: '', disabled: false, label, closest: () => label });
+    }
+    return controls.get(id)!;
+  };
+  const source = renderer.slice(renderer.indexOf('function renderSenderSettings('), renderer.indexOf('async function bootUnlocked('));
+  const settingsUi = runInNewContext(`${source}\n({ renderSenderSettings, readSenderSettings });`, { $: control });
+  settingsUi.renderSenderSettings(DEFAULT_SETTINGS);
+  const tip = control('settings-bonus-helius-sender-tip');
+  const toggle = control('settings-bonus-use-helius-sender');
+  assert.ok(tip.label.hidden && tip.disabled);
+  assert.equal(control('settings-helius-sender-tip').disabled, false);
+  toggle.checked = true;
+  toggle.onchange!();
+  assert.ok(!tip.label.hidden && !tip.disabled);
+  tip.value = '0.0007';
+  assert.equal(settingsUi.readSenderSettings('settings-bonus-', DEFAULT_SETTINGS.bonusSender).heliusSenderTipSol, 0.0007);
+  toggle.checked = false;
+  toggle.onchange!();
+  assert.ok(tip.label.hidden && tip.disabled);
+  assert.equal(settingsUi.readSenderSettings('settings-bonus-', DEFAULT_SETTINGS.bonusSender).heliusSenderTipSol, 0.0002);
 });
 
 test('FCFS can use the configured RPC, with priority fee and no Helius tip', async () => {

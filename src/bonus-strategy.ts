@@ -157,6 +157,7 @@ export interface BonusMarketFleet {
   minimumSeconds: number;
   endsAtMs: number;
   bidAtlas: number | null;
+  position: 'ours' | 'other' | 'empty';
   demand: BonusDemandContext;
 }
 
@@ -179,7 +180,7 @@ async function readBonusFleetMetadata(rpc: Rpc, addresses: Address[]) {
   return metadata;
 }
 
-export async function discoverBonusMarket(rpcUrl: string, faction: BonusFaction): Promise<BonusMarketFleet[]> {
+export async function discoverBonusMarket(rpcUrl: string, faction: BonusFaction, owner: Pick<AppSettings, 'playerProfile' | 'walletAddress'>): Promise<BonusMarketFleet[]> {
   const sdk = rentalSdk();
   const rpc = createSolanaRpc(rpcUrl);
   const receivedAtMs = performance.now();
@@ -205,6 +206,7 @@ export async function discoverBonusMarket(rpcUrl: string, faction: BonusFaction)
         contractAddress: contract.address, fleetName: metadata.get(contract.data.fleet)?.name ?? contract.data.fleet,
         rate, minimumSeconds: Number(contract.data.durationMinSeconds), endsAtMs,
         bidAtlas: bidAtlas == null ? null : Math.max(rate, bidAtlas),
+        position: bonusReservationPosition(fleet.raw, owner),
         demand: bonusDemandContext(fleet.raw),
       });
     }
@@ -215,6 +217,11 @@ export async function discoverBonusMarket(rpcUrl: string, faction: BonusFaction)
 export function ourBonusDefender(raw: ContractSnapshot, settings: Pick<AppSettings, 'playerProfile' | 'walletAddress'>): boolean {
   const queued = raw.queuedRental?.data;
   return queued != null && (queued.borrowerProfile === settings.playerProfile || queued.borrower === settings.walletAddress);
+}
+
+export function bonusReservationPosition(raw: ContractSnapshot, owner: Pick<AppSettings, 'playerProfile' | 'walletAddress'>): BonusMarketFleet['position'] {
+  if (!raw.queuedRental) return 'empty';
+  return ourBonusDefender(raw, owner) ? 'ours' : 'other';
 }
 
 export function chainNow(fleet: BonusFleet): number {
@@ -304,6 +311,9 @@ export async function executeBonusBid(
     return { acknowledged: submitPreparedTransaction(prepared.wire, senderSettings).then(() => true, () => false) };
   }));
   if (!('acknowledged' in submission)) return submission;
-  if (!await submission.acknowledged) return { status: 'pending', detail: 'Submission uncertain · checking for confirmation' };
+  if (!await submission.acknowledged) {
+    const sender = senderSettings.useHeliusSender ? 'Helius Sender' : 'Direct RPC';
+    return { status: 'pending', detail: `${sender} did not acknowledge the bid · confirmation pending` };
+  }
   return { status: 'submitted', detail: `FCFS bid submitted · ${bidAtlas.toLocaleString(undefined, { maximumFractionDigits: 2 })} ATLAS` };
 }

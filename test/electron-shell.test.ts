@@ -34,6 +34,8 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
   let now = initialTime;
   let rentalEnd: number | null = now + 120_000;
   let timerDelay: number | undefined;
+  let failingBid: string | undefined;
+  let status: { rows: Record<string, { nextCheckAtMs: number; detail?: string }> };
   const batches: string[][] = [];
   const attempts: string[] = [];
   const armed = (contractAddress: string) => ({ contractAddress, fcfs: true, maximumBidAtlas: 4000, market: true as const });
@@ -56,10 +58,11 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
           snapshot: { activeRentalEndsAtMs: rentalEnd, rentalRateAtlasPerDay: 3500, minimumDurationSeconds: 86400 },
         }])) };
       },
-      ourBonusDefender: () => false,
+      bonusReservationPosition: () => 'empty',
       planBonusReservation: () => ({ kind: 'blocked' }),
       executeBonusBid: async ({ contractAddress }: { contractAddress: string }) => {
         attempts.push(contractAddress);
+        if (contractAddress === failingBid) throw new Error('RPC timed out');
         return { status: 'waiting', detail: 'Our bid is holding' };
       },
     },
@@ -68,7 +71,7 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
     AbortSignal, Date: { now: () => now }, clearTimeout: () => { timerDelay = undefined; },
     setTimeout: (_callback: () => void, delay: number) => { timerDelay = delay; },
     bonusGeneration: 0, bonusTimer: null, bonusPolling: false, bonusSchedule: null, bonusStatus: { profile: '', rows: {} },
-    mainWindow: { isDestroyed: () => false, webContents: { send() {} } },
+    mainWindow: { isDestroyed: () => false, webContents: { send(_channel: string, value: typeof status) { status = value; } } },
     app: { getPath: () => '/data' }, watchlistPath: () => '/watchlist', historyDatabasePath: () => '/history',
     domainModule: async (name: keyof typeof modules) => modules[name],
     loadRuntimeSettings: async () => ({
@@ -87,6 +90,8 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
   await poll();
   assert.equal(batches.length, 1);
   assert.equal(timerDelay, 130_000);
+  assert.equal(status!.rows.one.nextCheckAtMs, now + 130_000);
+  assert.equal(status!.rows.later.nextCheckAtMs, now + day);
   now += 130_000;
   rentalEnd = null;
   await poll();
@@ -101,6 +106,13 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
   await poll();
   assert.deepEqual(batches.at(-1), ['one', 'two', 'later']);
   assert.equal(timerDelay, day);
+
+  now += day;
+  failingBid = 'one';
+  await poll();
+  assert.equal(timerDelay, 15 * 60_000);
+  assert.match(status!.rows.one.detail!, /retry scheduled/);
+  assert.equal(status!.rows.two.nextCheckAtMs, now + day);
 
   rules = [];
   await poll();
@@ -385,6 +397,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     .map(([contractAddress, rate, endsAtMs = now + 60_000]) => ({
       contractAddress, fleetName: contractAddress, rate, endsAtMs, minimumSeconds: 86400,
       bidAtlas: contractAddress === 'incomplete' ? null : contractAddress === 'twelve' ? 12 : 3,
+      position: contractAddress === 'zero' ? 'ours' : contractAddress === 'three' ? 'other' : 'empty',
     }));
   const sources = [
     renderer.slice(renderer.indexOf('let bonusSort = '), renderer.indexOf('async function scanBonusMarket(')),
@@ -394,9 +407,13 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     $: (id: string) => elements.get(id), el: (_tag: string, text: string) => new Element(text),
     input: () => new Element(), n: String, heldTime: String,
     document: { activeElement: null }, S: { settings: { playerProfile: 'p', rpcUrl: 'r' }, live: new Map() },
-    bonusStrategy: { profile: 'p', configuration: { minimumRateAtlasPerDay: 3000, rules: [] } },
+    bonusStrategy: { profile: 'p', configuration: {
+      minimumRateAtlasPerDay: 3000,
+      rules: ['zero', 'three'].map(contractAddress => ({ contractAddress, fcfs: true, market: true, maximumBidAtlas: 5000 })),
+    } },
     bonusMarket: { profile: 'p', rpcUrl: 'r', report: { rows, faction: 'MUD', fetchedAtMs: 1 }, demand },
-    bonusMarketRequest: null, bonusDemandRequest: null, latestBonusStatus: null,
+    bonusMarketRequest: null, bonusDemandRequest: null, RulesDisplay: { utc: String },
+    latestBonusStatus: { profile: 'p', rows: { three: { nextCheckAtMs: now + 60_000 } } },
     bonusError: '', bonusSaving: false, bonusDemandError: '',
   });
   render();
@@ -405,6 +422,11 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     (row.children.at(-1)?.children[0] ?? row.children.at(-1))?.textContent]);
   assert.deepEqual(rendered, [['incomplete', 'History incomplete'], ['three', '3 wallets'], ['twelve', '12 wallets'],
     ['unchecked', '—'], ['zero', '0 wallets']]);
+  const statusOf = (name: string) => body.children.find(row => row.children[0].textContent === name)!.children[9].children;
+  assert.equal(statusOf('zero')[0].textContent, 'Our bid is holding');
+  assert.equal(statusOf('three')[0].textContent, 'Other bid is holding');
+  assert.match(statusOf('three')[1].textContent, /^Next FCFS check in /);
+  assert.equal(statusOf('unchecked')[0].textContent, 'Reservation available');
   const fleetOrder = () => body.children.map(row => row.children[0].textContent);
   clickSort('wallets');
   assert.equal(headers.get('duration')!.attributes.has('aria-sort'), false);

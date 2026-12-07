@@ -403,14 +403,14 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     renderer.slice(renderer.indexOf('let bonusSort = '), renderer.indexOf('async function scanBonusMarket(')),
     renderer.slice(renderer.indexOf('function bonusDemandLabel('), renderer.indexOf('function showBonusDemand(')),
   ];
+  const rules = ['zero', 'three', 'waiting', 'expired'].map(contractAddress => ({
+    contractAddress, fcfs: true, market: true, maximumBidAtlas: 5000,
+  }));
   const render = runInNewContext(`${sources.join('\n')}\nrenderBonusStrategy;`, {
     $: (id: string) => elements.get(id), el: (_tag: string, text: string) => new Element(text),
     input: () => new Element(), n: String, heldTime: String,
     document: { activeElement: null }, S: { settings: { playerProfile: 'p', rpcUrl: 'r' }, live: new Map() },
-    bonusStrategy: { profile: 'p', configuration: {
-      minimumRateAtlasPerDay: 3000,
-      rules: ['zero', 'three'].map(contractAddress => ({ contractAddress, fcfs: true, market: true, maximumBidAtlas: 5000 })),
-    } },
+    bonusStrategy: { profile: 'p', configuration: { minimumRateAtlasPerDay: 3000, rules } },
     bonusMarket: { profile: 'p', rpcUrl: 'r', report: { rows, faction: 'MUD', fetchedAtMs: 1 }, demand },
     bonusMarketRequest: null, bonusDemandRequest: null, RulesDisplay: { utc: String },
     latestBonusStatus: { profile: 'p', rows: { three: { nextCheckAtMs: now + 60_000 } } },
@@ -443,6 +443,14 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   assert.deepEqual(fleetOrder(), ['three', 'unchecked', 'zero', 'twelve', 'incomplete']);
   clickSort('nextBid');
   assert.deepEqual(fleetOrder(), ['twelve', 'three', 'unchecked', 'zero', 'incomplete']);
+  rows.find(row => row.contractAddress === 'three')!.rate = 2999;
+  render();
+  assert.ok(fleetOrder().includes('three'));
+  assert.equal(statusOf('three')[1].textContent, 'FCFS paused below Min rate/d');
+  assert.ok(!fleetOrder().includes('below-rate'));
+  rules.find(rule => rule.contractAddress === 'three')!.fcfs = false;
+  render();
+  assert.ok(!fleetOrder().includes('three'));
   const scan = renderer.slice(renderer.indexOf('async function scanBonusMarket('), renderer.indexOf('function bonusDemandLabel('));
   assert.match(scan, /void checkBonusDemand\(\)/);
   assert.doesNotMatch(renderer, /bonus-check-demand/);

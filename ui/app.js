@@ -333,7 +333,8 @@ function activeBonusListings(market, configuration, report) {
       quote: latest, rate: latest?.rate ?? listing.rate,
       ends: listing.endsAtMs,
     };
-  }).filter(({ rate, ends }) => rate >= configuration.minimumRateAtlasPerDay && ends > now);
+  }).filter(({ listing, rate, ends }) => ends > now
+    && (rate >= configuration.minimumRateAtlasPerDay || armed.has(listing.contractAddress)));
 }
 
 function renderBonusStrategy(force = false) {
@@ -379,8 +380,11 @@ function renderBonusStrategy(force = false) {
       : legacyOrphan ? 'Enable FCFS here to resume' : null;
     const positionLabel = position === 'ours' ? 'Our bid is holding'
       : position === 'other' ? 'Other bid is holding' : 'Reservation available';
-    const fcfsDetail = paused || !outcome?.detail || [positionLabel, 'Our bid is holding'].includes(outcome.detail)
-      ? null : outcome.detail;
+    const belowMinimumDetail = 'FCFS paused below Min rate/d';
+    const previousDetail = outcome?.detail;
+    const fcfsDetail = paused ? null
+      : rule.fcfs && rate < configuration.minimumRateAtlasPerDay ? belowMinimumDetail
+      : [positionLabel, 'Our bid is holding', belowMinimumDetail].includes(previousDetail) ? null : previousDetail;
     const pending = demandRun?.pending.has(contractAddress);
     const proof = pending ? null : scan.demand.get(contractAddress)?.diagnostic;
     return {
@@ -393,7 +397,7 @@ function renderBonusStrategy(force = false) {
   });
   const completed = rows.filter(row => scan?.demand.has(row.contractAddress)).length;
   if (!scanning && market?.fetchedAtMs != null) {
-    marketNote.textContent = [market.error, `${rows.length} ${market.faction} fleets with active rentals at or above Min rate/d`].filter(Boolean).join(' · ');
+    marketNote.textContent = [market.error, `${rows.length} ${market.faction} fleets shown`].filter(Boolean).join(' · ');
   } else if (market?.error) marketNote.textContent = market.error;
   $('bonus-demand-status').textContent = bonusDemandError || (demandRun
     ? `Checking demand · ${demandRun.checked}/${demandRun.total}`
@@ -454,7 +458,7 @@ function renderBonusStrategy(force = false) {
     body.append(tr);
   }
   if (!scanning && !rows.length && !note.textContent && market?.fetchedAtMs) {
-    note.textContent = 'No active rentals in this faction meet Min rate/d.';
+    note.textContent = 'No active rentals in this faction meet Min rate/d or have FCFS checked.';
   }
 }
 

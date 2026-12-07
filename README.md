@@ -31,8 +31,9 @@ prevent duplicate automatic sends for the same row and rental end across refresh
 ## Bonus Strategy
 
 Bonus Strategy lists reservable fleets with an active rental in the Player Profile’s
-on-chain faction. It requires the configured Min rate/d (3,000 ATLAS by default). The list sorts by
-minimum rental duration. Set a positive Max bid and enable FCFS directly on a listing.
+on-chain faction that meet Min rate/d (3,000 ATLAS by default) or have FCFS checked.
+Below the minimum, FCFS bidding is paused and the checked listing stays visible.
+The list sorts by minimum rental duration. Set a positive Max bid and enable FCFS directly on a listing.
 
 The **Demand · last period** column automatically counts distinct wallets with
 successful bids during the full last completed reservation period. Select a count

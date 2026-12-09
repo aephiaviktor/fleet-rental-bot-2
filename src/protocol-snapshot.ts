@@ -1,12 +1,14 @@
 import { createRequire } from 'node:module';
-import { createSolanaRpc } from '@solana/kit';
+import { address, createSolanaRpc, type Address } from '@solana/kit';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetWatchEntry, type WalletOwnership, type WalletPosition } from './model.js';
 import { rentalSdk } from './rental-sdk.js';
 
 const DEFAULT_DECIMAL_FACTOR = 100_000_000;
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
-const { fetchAllMaybeRentalState, RentalStatus } = createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
+export const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
+const { fetchAllMaybeRentalState, getConfigStateDecoder, getContractStateDecoder, getRentalStateDecoder, RentalStatus } =
+  createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
 
 function queuedIdentity(queued: NonNullable<ContractSnapshot['queuedRental']>['data']): string {
   return `${queued.borrower}:${queued.createdAt}:${queued.bidAtlas}:${queued.bidPoints}:${queued.escrow}`;
@@ -123,6 +125,46 @@ export async function loadRawContractSnapshot(contractAddress: string, rpcUrl: s
     throw new Error('The contract points to a rental account that could not be loaded.');
   }
   return snapshot;
+}
+
+/** Read the closing state and its clock from a single processed RPC bank. */
+export async function createClosingSnapshotReader(base: ContractSnapshot, rpcUrl: string) {
+  const sdk = rentalSdk();
+  const rpc = createSolanaRpc(rpcUrl);
+  const [activeAddress, queuedAddress] = await Promise.all([
+    sdk.deriveActiveRental(base.contract.address, NEXT_GEN_SRSLY_PROGRAM_ID),
+    sdk.deriveQueuedRental(base.contract.address, NEXT_GEN_SRSLY_PROGRAM_ID),
+  ]);
+  const accounts = [base.config.address, base.contract.address, activeAddress, queuedAddress, address(CLOCK_SYSVAR)];
+  const configDecoder = getConfigStateDecoder();
+  const contractDecoder = getContractStateDecoder();
+  const rentalDecoder = getRentalStateDecoder();
+  return async (): Promise<ContractSnapshot> => {
+    const { value: [configAccount, contractAccount, activeAccount, queuedAccount, clock] } = await rpc.getMultipleAccounts(
+      accounts, { encoding: 'base64', commitment: 'processed' },
+    ).send();
+    if (configAccount?.owner !== NEXT_GEN_SRSLY_PROGRAM_ID || contractAccount?.owner !== NEXT_GEN_SRSLY_PROGRAM_ID || !clock) {
+      throw new Error('Closing rental state is unavailable');
+    }
+    const config = { address: base.config.address, data: configDecoder.decode(Buffer.from(configAccount.data[0], 'base64')) };
+    const contract = { address: base.contract.address, data: contractDecoder.decode(Buffer.from(contractAccount.data[0], 'base64')) };
+    const readRental = (account: typeof activeAccount, expected: Address, pointer: string) => {
+      if (pointer === SYSTEM_PROGRAM) return null;
+      if (pointer !== expected || account?.owner !== NEXT_GEN_SRSLY_PROGRAM_ID) throw new Error('Closing rental pointer changed or is unavailable');
+      const data = rentalDecoder.decode(Buffer.from(account.data[0], 'base64'));
+      if (data.contract !== contract.address) throw new Error('Unexpected closing rental state');
+      return { address: expected, data };
+    };
+    const activeRental = readRental(activeAccount, activeAddress, contract.data.activeRental);
+    const queuedRental = readRental(queuedAccount, queuedAddress, contract.data.queuedRental);
+    const nowSeconds = Number(Buffer.from(clock.data[0], 'base64').readBigInt64LE(32));
+    const snapshot = { config, contract, activeRental, queuedRental, nowSeconds };
+    return {
+      ...snapshot,
+      minimumBid: sdk.computeMinimumBidFromSnapshot(snapshot),
+      effectiveRate: sdk.rateAfterStaleDecay(contract.data, config.data, nowSeconds),
+    };
+  };
 }
 
 /** Compare queued rental accounts in batches and let the full refresh resolve changes. */

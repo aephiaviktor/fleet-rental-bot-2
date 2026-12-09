@@ -431,16 +431,18 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
               await recordLcfsAttempt(`timing:${key}:${event.phase}`, 'timing', JSON.stringify(event));
             },
             onSubmission: async event => {
+              if (event.status === 'submitted' && event.signature) {
+                const sentAtMs = event.localMs ?? Date.now();
+                void domainModule('lcfs-diagnostics').then(({ observeLcfsConfirmation }) =>
+                  observeLcfsConfirmation(latestSettings.rpcUrl, event.signature, sentAtMs,
+                    result => recordLcfsAttempt(`confirmation:${key}:${event.signature}`, result.status, JSON.stringify(result))),
+                ).catch(() => {});
+              }
               await recordLcfsAttempt(
                 `submission:${key}:${event.lane}:${Date.now()}`,
                 event.status,
                 JSON.stringify(event),
               );
-              if (event.status === 'submitted' && event.signature) {
-                const { observeLcfsConfirmation } = await domainModule('lcfs-diagnostics');
-                void observeLcfsConfirmation(latestSettings.rpcUrl, event.signature, event.localMs ?? Date.now(),
-                  result => recordLcfsAttempt(`confirmation:${key}:${event.signature}`, result.status, JSON.stringify(result))).catch(() => {});
-              }
             },
             recordIntent: async (wire, amount) => {
               const { getTransactionDecoder, getSignatureFromTransaction } = await import('@solana/kit');

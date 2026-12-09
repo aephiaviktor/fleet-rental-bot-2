@@ -16,6 +16,9 @@ interface Confirmation {
   signature: string;
   observedAtMs: number;
   confirmationLatencyMs: number;
+  firstObservedAtMs?: number;
+  firstObservedLatencyMs?: number;
+  firstObservedSlot?: string;
   slot?: string;
   blockTimeMs?: number | null;
   error?: unknown;
@@ -23,22 +26,32 @@ interface Confirmation {
 /** Runs in the background: confirmation latency is not asserted to be execution latency. */
 export async function observeLcfsConfirmation(rpcUrl: string, sig: string, sentAtMs: number, record: (result: Confirmation) => Promise<unknown>): Promise<void> {
   const rpc = createSolanaRpc(rpcUrl);
-  for (let attempt = 0; attempt < 18; attempt++) {
-    await new Promise(resolve => setTimeout(resolve, 5_000));
+  const transactionSignature = signature(sig);
+  const startedAtMs = Date.now();
+  const deadlineMs = startedAtMs + 90_000;
+  let firstObserved: Pick<Confirmation, 'firstObservedAtMs' | 'firstObservedLatencyMs' | 'firstObservedSlot'> = {};
+  while (Date.now() < deadlineMs) {
     try {
-      const result = await rpc.getSignatureStatuses([signature(sig)], { searchTransactionHistory: true }).send();
+      const fastPoll = Date.now() - startedAtMs < 2_000;
+      const result = await rpc.getSignatureStatuses([transactionSignature], { searchTransactionHistory: !fastPoll }).send();
+      const observedAtMs = Date.now();
       const status = result.value[0];
+      if (status && firstObserved.firstObservedAtMs === undefined) {
+        firstObserved = { firstObservedAtMs: observedAtMs, firstObservedLatencyMs: observedAtMs - sentAtMs, firstObservedSlot: String(status.slot) };
+      }
       if (status && (status.confirmationStatus === 'confirmed' || status.confirmationStatus === 'finalized')) {
         let blockTimeMs: number | null = null;
         try {
-          const tx = await rpc.getTransaction(signature(sig), { commitment: 'confirmed', encoding: 'json', maxSupportedTransactionVersion: 0 }).send();
+          const tx = await rpc.getTransaction(transactionSignature, { commitment: 'confirmed', encoding: 'json', maxSupportedTransactionVersion: 0 }).send();
           if (tx?.blockTime != null) blockTimeMs = Number(tx.blockTime) * 1_000;
         } catch { /* Confirmation remains valid even if the block timestamp is unavailable. */ }
-        await record({ blockTimeMs, status: status.err ? 'failed-on-chain' : 'confirmed', signature: sig, observedAtMs: Date.now(),
-          confirmationLatencyMs: Date.now() - sentAtMs, slot: String(status.slot), error: status.err });
+        await record({ ...firstObserved, blockTimeMs, status: status.err ? 'failed-on-chain' : 'confirmed', signature: sig,
+          observedAtMs, confirmationLatencyMs: observedAtMs - sentAtMs, slot: String(status.slot), error: status.err });
         return;
       }
     } catch { /* Keep trying without interrupting the bidding window. */ }
+    const delayMs = firstObserved.firstObservedAtMs === undefined && Date.now() - startedAtMs < 2_000 ? 250 : 5_000;
+    await new Promise(resolve => setTimeout(resolve, Math.min(delayMs, Math.max(0, deadlineMs - Date.now()))));
   }
-  await record({ status: 'confirmation-unknown', signature: sig, observedAtMs: Date.now(), confirmationLatencyMs: Date.now() - sentAtMs });
+  await record({ ...firstObserved, status: 'confirmation-unknown', signature: sig, observedAtMs: Date.now(), confirmationLatencyMs: Date.now() - sentAtMs });
 }

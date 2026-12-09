@@ -16,6 +16,7 @@ export interface AppSettings extends SenderSettings {
   useRpcLimiter: boolean;
   rpcUrl: string;
   warmUpAddresses: string[];
+  defensiveRaiseOpponent: string;
   rpcRequestsPerSecond: number;
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
@@ -41,6 +42,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useRpcLimiter: false,
   rpcUrl: 'https://api.mainnet-beta.solana.com',
   warmUpAddresses: [],
+  defensiveRaiseOpponent: '',
   rpcRequestsPerSecond: 5,
   refreshIntervalSeconds: 60,
   ...DEFAULT_BONUS_SENDER,
@@ -104,6 +106,8 @@ export function validateSettings(value: unknown): AppSettings {
   const legacyProfile = candidate.usturPlayerProfile ?? candidate.challengerProfileAddress ?? '';
   const playerProfile = candidate.playerProfile ?? legacyProfile;
   if (typeof playerProfile !== 'string') throw new Error('Player Profile must be a string');
+  const defensiveRaiseOpponent = candidate.defensiveRaiseOpponent ?? '';
+  if (typeof defensiveRaiseOpponent !== 'string') throw new Error('Defensive raise opponent must be a wallet address');
   const walletAddress = candidate.walletAddress ?? '';
   if (typeof walletAddress !== 'string') throw new Error('Wallet address must be a string');
   const rpcRequestsPerSecond = candidate.rpcRequestsPerSecond ?? 5;
@@ -133,6 +137,7 @@ export function validateSettings(value: unknown): AppSettings {
     useRpcLimiter: false,
     rpcUrl: candidate.rpcUrl,
     warmUpAddresses,
+    defensiveRaiseOpponent: defensiveRaiseOpponent.trim() ? requireSolanaAddress(defensiveRaiseOpponent.trim(), 'Defensive raise opponent') : '',
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
     ...fleetSender,

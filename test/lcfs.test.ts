@@ -31,6 +31,85 @@ const snapshot: FleetContractSnapshot = {
   fleetWeight: 1, basePointsPerDay: 1, effectivePointsPerDay: 1,
 };
 const position: WalletPosition = { status: 'none', atlasLocked: 0, reservedAtMs: null };
+const opponent = 'YAJqXkPnL1RhudMERrUZ23ekVt891dL41GaYxcyZ5Bm';
+
+test('LCFS defensive raise is opt-in and validates the opponent wallet', () => {
+  const { defensiveRaiseOpponent, ...oldSettings } = DEFAULT_SETTINGS;
+  assert.equal(defensiveRaiseOpponent, '');
+  assert.equal(validateSettings(oldSettings).defensiveRaiseOpponent, '');
+  assert.equal(validateSettings({ ...oldSettings, defensiveRaiseOpponent: ` ${opponent} ` }).defensiveRaiseOpponent, opponent);
+  assert.throws(() => validateSettings({ ...oldSettings, defensiveRaiseOpponent: 'invalid' }), /Defensive raise opponent/);
+});
+
+for (const scenario of [
+  { name: 'prior bid from the opponent while another wallet rents the fleet', send: true },
+  { name: 'no prior bid from the opponent', noHistory: true, send: false },
+  { name: 'opponent history unavailable', historyError: true, send: false },
+  { name: 'no opt-in', opponentAddress: '', send: false },
+  { name: 'bid above the cap', cap: 5_917, send: false },
+  { name: 'reservation changed before funding completed', changeReservation: true, send: false },
+  { name: 'reservation held by another wallet on the profile', defender: 'other-owned-wallet', send: false },
+]) {
+  test(`LCFS defensive raise: ${scenario.name}`, async () => {
+    let nowMs = 60_000;
+    let reservationIdentity = 'current-reservation';
+    const fleet = { ...entry, requestedDurationSeconds: 86400, maximumReservationBidAtlas: scenario.cap ?? 6_500 };
+    const current = {
+      ...snapshot,
+      activeRentalEndsAtMs: 100_000,
+      reservationDefender: scenario.defender ?? 'our-signer',
+      reservationBidAtlas: 4_931,
+      reservationBidPoints: 0,
+      minimumTakeoverBidAtlas: 5_417,
+      projectedExpiryTakeoverBidAtlas: 5_424.1,
+    };
+    const raw = {
+      activeRental: { data: { borrower: 'other-renter' } },
+      queuedRental: { data: { startTime: 50n, endTime: 172_850n } },
+    } as never;
+    const prepared: Array<{ bid: number; duration: number }> = [];
+    const sentAt: number[] = [];
+    const lanes: string[] = [];
+    let historyChecks = 0;
+    const result = await executeLcfsAttempt(fleet, {
+      ...DEFAULT_SETTINGS,
+      walletAddress: 'our-signer',
+      playerProfile: 'our-profile',
+      defensiveRaiseOpponent: scenario.opponentAddress ?? opponent,
+      lcfsLeadTimeSeconds: 8,
+    }, 'unused-in-mock', undefined, {
+      now: () => nowMs,
+      waitUntil: async (target) => { nowMs = target; },
+      fetchBundle: async () => ({ raw, mapped: { ...current, reservationIdentity } }),
+      resolveOwnedWallets: async () => ['our-signer', 'other-owned-wallet'],
+      hasRecentOpponentBid: async (_, contract, wallet) => {
+        historyChecks += 1;
+        assert.equal(contract, fleet.contractAddress);
+        assert.equal(wallet, opponent);
+        if (scenario.historyError) throw new Error('RPC history unavailable');
+        return !scenario.noHistory;
+      },
+      loadBalance: async () => {
+        if (scenario.changeReservation) reservationIdentity = 'replacement-reservation';
+        return 6_118;
+      },
+      build: async ({ plan }) => {
+        if (plan.kind === 'ready') prepared.push({ bid: plan.bidAtlas, duration: plan.requestedDurationSeconds });
+        return [];
+      },
+      prepareTransaction: async () => 'unsigned-test-placeholder',
+      recordPendingFunding: () => {},
+      submitPrepared: async () => { sentAt.push(nowMs); return 'test-signature'; },
+      onSubmission: ({ lane, status }) => { if (status === 'submitted') lanes.push(lane); },
+      monitorAfterPrimary: true,
+    }, 100_000);
+    assert.equal(result.kind, scenario.send ? 'submitted' : 'blocked');
+    assert.deepEqual(sentAt, scenario.send ? [95_000] : []);
+    assert.deepEqual(lanes, scenario.send ? ['defensive-raise'] : []);
+    assert.deepEqual(prepared, scenario.send || scenario.changeReservation ? [{ bid: 5_918, duration: 172_800 }] : []);
+    assert.equal(historyChecks, scenario.opponentAddress === '' || scenario.cap || scenario.defender ? 0 : 1);
+  });
+}
 
 test('LCFS settings default to five seconds and migrate shorter legacy lead times', () => {
   assert.equal(DEFAULT_SETTINGS.lcfsLeadTimeSeconds, 5);
@@ -332,7 +411,7 @@ test('LCFS prepares at T-30, rebuilds changed state, checks again, and sends by 
     validateAccess: async (force = false) => { accessChecks.push(force); },
   }, 100_000);
   assert.equal(result.kind, 'submitted');
-  assert.deepEqual(waits, [70_000, 90_000, 93_000, 95_000]);
+  assert.deepEqual(waits, [70_000, 90_000, 93_000, 94_500, 95_000]);
   assert.deepEqual(preparedBids, [11_000, 13_200]);
   assert.deepEqual(sentCandidates, ['candidate-2']);
   assert.deepEqual(accessChecks, [false, true, false, false]);
@@ -465,8 +544,8 @@ test('LCFS shifts every phase to the observed Solana whole-second clock', async 
     }, 100_000,
   );
   assert.equal(result.kind, 'submitted');
-  assert.deepEqual(waits, [71_000, 91_000, 94_000, 96_000]);
-  assert.deepEqual(phaseFetches, [...waits, waits.at(-1)]);
+  assert.deepEqual(waits, [71_000, 91_000, 94_000, 95_500, 96_000]);
+  assert.deepEqual(phaseFetches, [71_000, 91_000, 94_000, 94_000, 95_500]);
 });
 
 

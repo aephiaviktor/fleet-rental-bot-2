@@ -32,7 +32,7 @@ prevent duplicate automatic sends for the same row and rental end across refresh
 
 Bonus Strategy lists reservable fleets with an active rental in the Player Profile’s
 on-chain faction that meet Min rate/d (3,000 ATLAS by default) or have FCFS checked.
-Below the minimum, FCFS bidding is paused and the checked listing stays visible.
+Checked fleets remain eligible for FCFS bidding at any rental rate that meets their bid cap and the reservation rules.
 The list sorts by minimum rental duration. Set a positive Max bid and enable FCFS directly on a listing.
 
 The **Demand · last period** column automatically counts distinct wallets with

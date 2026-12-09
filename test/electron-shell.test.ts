@@ -26,7 +26,7 @@ test('Electron shell keeps renderer sandboxed and runs both automated bid strate
   assert.match(main, /icon:\s*INSTANCE\.icon/);
 });
 
-test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed handover', async () => {
+test('FCFS checks due fleets at any rate, resumes its saved schedule, and retries a delayed handover', async () => {
   const main = await readFile('electron/main.cjs', 'utf8');
   const source = main.slice(main.indexOf('function scheduleBonusPoll('), main.indexOf('async function scheduleLcfsAttempts('));
   const initialTime = 2_000_000_000_000;
@@ -55,7 +55,7 @@ test('FCFS batches due fleets, resumes its saved schedule, and retries a delayed
       pollBonusFleets: async (contracts: string[]) => {
         batches.push(Array.from(contracts));
         return { outsideFaction: new Set(), fleets: new Map(contracts.map(contract => [contract, {
-          snapshot: { activeRentalEndsAtMs: rentalEnd, rentalRateAtlasPerDay: 3500, minimumDurationSeconds: 86400 },
+          snapshot: { activeRentalEndsAtMs: rentalEnd, rentalRateAtlasPerDay: contract === 'one' ? 441 : 3500, minimumDurationSeconds: 86400 },
         }])) };
       },
       bonusReservationPosition: () => 'empty',
@@ -446,7 +446,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   rows.find(row => row.contractAddress === 'three')!.rate = 2999;
   render();
   assert.ok(fleetOrder().includes('three'));
-  assert.equal(statusOf('three')[1].textContent, 'FCFS paused below Min rate/d');
+  assert.match(statusOf('three')[1].textContent, /^Next FCFS check in /);
   assert.ok(!fleetOrder().includes('below-rate'));
   rules.find(rule => rule.contractAddress === 'three')!.fcfs = false;
   render();

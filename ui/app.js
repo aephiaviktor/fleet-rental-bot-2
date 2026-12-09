@@ -380,11 +380,8 @@ function renderBonusStrategy(force = false) {
       : legacyOrphan ? 'Enable FCFS here to resume' : null;
     const positionLabel = position === 'ours' ? 'Our bid is holding'
       : position === 'other' ? 'Other bid is holding' : 'Reservation available';
-    const belowMinimumDetail = 'FCFS paused below Min rate/d';
-    const previousDetail = outcome?.detail;
-    const fcfsDetail = paused ? null
-      : rule.fcfs && rate < configuration.minimumRateAtlasPerDay ? belowMinimumDetail
-      : [positionLabel, 'Our bid is holding', belowMinimumDetail].includes(previousDetail) ? null : previousDetail;
+    const fcfsDetail = paused || !outcome?.detail || [positionLabel, 'Our bid is holding'].includes(outcome.detail)
+      ? null : outcome.detail;
     const pending = demandRun?.pending.has(contractAddress);
     const proof = pending ? null : scan.demand.get(contractAddress)?.diagnostic;
     return {

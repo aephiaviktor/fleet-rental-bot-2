@@ -335,10 +335,6 @@ async function pollBonusStrategy() {
         requiredAtlas: plan.kind === 'ready' ? plan.requiredAtlas : null,
       };
       try {
-        if (snapshot.rentalRateAtlasPerDay < strategy.minimumRateAtlasPerDay) {
-          status.rows[contract] = { ...row, status: 'waiting', detail: 'FCFS paused below Min rate/d' };
-          continue;
-        }
         const outcome = await withRpcDeadline(AbortSignal.timeout(15_000), () => executeBonusBid(
           entry, rule, fleet, { ...settings, faction }, directory, historyDatabasePath(), async () => {
             await requireAephiaAccess();

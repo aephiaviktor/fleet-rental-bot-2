@@ -3,6 +3,7 @@ import { address, createSolanaRpc, type Address } from '@solana/kit';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetWatchEntry, type WalletOwnership, type WalletPosition } from './model.js';
 import { rentalSdk } from './rental-sdk.js';
+import { ATLAS_MINT, type AtlasBalanceSnapshot } from './funding.js';
 
 const DEFAULT_DECIMAL_FACTOR = 100_000_000;
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
@@ -127,8 +128,10 @@ export async function loadRawContractSnapshot(contractAddress: string, rpcUrl: s
   return snapshot;
 }
 
-/** Read the closing state and its clock from a single processed RPC bank. */
-export async function createClosingSnapshotReader(base: ContractSnapshot, rpcUrl: string) {
+export type ClosingSnapshot = ContractSnapshot & { funding?: AtlasBalanceSnapshot };
+
+/** Read the closing state, signing wallet funding and clock from one processed bank. */
+export async function createClosingSnapshotReader(base: ContractSnapshot, rpcUrl: string, wallet?: string) {
   const sdk = rentalSdk();
   const rpc = createSolanaRpc(rpcUrl);
   const [activeAddress, queuedAddress] = await Promise.all([
@@ -136,11 +139,12 @@ export async function createClosingSnapshotReader(base: ContractSnapshot, rpcUrl
     sdk.deriveQueuedRental(base.contract.address, NEXT_GEN_SRSLY_PROGRAM_ID),
   ]);
   const accounts = [base.config.address, base.contract.address, activeAddress, queuedAddress, address(CLOCK_SYSVAR)];
+  if (wallet) accounts.push(await sdk.deriveAssociatedTokenAccount(address(wallet), address(ATLAS_MINT)));
   const configDecoder = getConfigStateDecoder();
   const contractDecoder = getContractStateDecoder();
   const rentalDecoder = getRentalStateDecoder();
-  return async (): Promise<ContractSnapshot> => {
-    const { value: [configAccount, contractAccount, activeAccount, queuedAccount, clock] } = await rpc.getMultipleAccounts(
+  return async (): Promise<ClosingSnapshot> => {
+    const { context, value: [configAccount, contractAccount, activeAccount, queuedAccount, clock, fundingAccount] } = await rpc.getMultipleAccounts(
       accounts, { encoding: 'base64', commitment: 'processed' },
     ).send();
     if (configAccount?.owner !== NEXT_GEN_SRSLY_PROGRAM_ID || contractAccount?.owner !== NEXT_GEN_SRSLY_PROGRAM_ID || !clock) {
@@ -163,6 +167,7 @@ export async function createClosingSnapshotReader(base: ContractSnapshot, rpcUrl
       ...snapshot,
       minimumBid: sdk.computeMinimumBidFromSnapshot(snapshot),
       effectiveRate: sdk.rateAfterStaleDecay(contract.data, config.data, nowSeconds),
+      funding: wallet ? { slot: context.slot, account: fundingAccount ?? null } : undefined,
     };
   };
 }

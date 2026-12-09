@@ -8,6 +8,25 @@ const FACTOR = 100_000_000;
 const pending = new Map<string, Map<string, { amount: number; blockhash: string; seenFinalizedValid?: boolean }>>();
 const balanceSlotFloors = new Map<string, bigint>();
 const walletLocks = new Map<string, Promise<unknown>>();
+
+export interface AtlasBalanceSnapshot {
+  slot: bigint;
+  account: { owner: string; data: readonly [string, string] } | null;
+}
+
+export function availableAtlasFromSnapshot(wallet: string, snapshot: AtlasBalanceSnapshot): number | null {
+  if (snapshot.slot < (balanceSlotFloors.get(wallet) ?? 0n)) return null;
+  const { account } = snapshot;
+  if (!account) return 0;
+  const bytes = Buffer.from(account.data[0], 'base64');
+  if (account.owner !== TOKEN_PROGRAM || bytes.length < 165 || bytes[108] !== 1) return null;
+  const decoder = getAddressDecoder();
+  if (decoder.decode(bytes.subarray(0, 32)) !== ATLAS_MINT || decoder.decode(bytes.subarray(32, 64)) !== wallet) return null;
+  const amount = bytes.readBigUInt64LE(64);
+  const heldAtlas = [...(pending.get(wallet)?.values() ?? [])].reduce((sum, held) => sum + held.amount, 0);
+  return amount <= BigInt(Number.MAX_SAFE_INTEGER) ? Math.max(0, Number(amount) / FACTOR - heldAtlas) : null;
+}
+
 export async function withFundingLock<T>(wallet: string, operation: () => Promise<T>): Promise<T> {
   const previous = walletLocks.get(wallet) ?? Promise.resolve();
   const current = previous.catch(() => {}).then(operation);
@@ -108,13 +127,7 @@ export async function loadAtlasBalance(wallet: string, rpcUrl: string): Promise<
     const floor = balanceSlotFloors.get(wallet) ?? 0n;
     minContextSlot = minContextSlot > floor ? minContextSlot : floor;
     balanceSlotFloors.set(wallet, minContextSlot);
-    const { value } = await rpc.getAccountInfo(ata, { encoding: 'base64', commitment: 'processed', minContextSlot }).send();
-    if (!value) return 0;
-    const bytes = Buffer.from(value.data[0], 'base64');
-    if (value.owner !== TOKEN_PROGRAM || bytes.length < 165 || bytes[108] !== 1) return null;
-    const decoder = getAddressDecoder();
-    if (decoder.decode(bytes.subarray(0, 32)) !== ATLAS_MINT || decoder.decode(bytes.subarray(32, 64)) !== wallet) return null;
-    const amount = bytes.readBigUInt64LE(64);
-    return amount <= BigInt(Number.MAX_SAFE_INTEGER) ? Math.max(0, Number(amount) / FACTOR - [...(entries?.values() ?? [])].reduce((sum, held) => sum + held.amount, 0)) : null;
+    const { value, context } = await rpc.getAccountInfo(ata, { encoding: 'base64', commitment: 'processed', minContextSlot }).send();
+    return availableAtlasFromSnapshot(wallet, { slot: context.slot, account: value });
   } catch { return null; }
 }

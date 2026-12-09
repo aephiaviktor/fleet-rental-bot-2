@@ -16,7 +16,6 @@ export interface AppSettings extends SenderSettings {
   useRpcLimiter: boolean;
   rpcUrl: string;
   warmUpAddresses: string[];
-  defensiveRaiseOpponent: string;
   rpcRequestsPerSecond: number;
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
@@ -42,8 +41,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   useRpcLimiter: false,
   rpcUrl: 'https://api.mainnet-beta.solana.com',
   warmUpAddresses: [],
-  defensiveRaiseOpponent: '',
-  rpcRequestsPerSecond: 5,
+  rpcRequestsPerSecond: 10,
   refreshIntervalSeconds: 60,
   ...DEFAULT_BONUS_SENDER,
   useHeliusSender: true,
@@ -106,11 +104,9 @@ export function validateSettings(value: unknown): AppSettings {
   const legacyProfile = candidate.usturPlayerProfile ?? candidate.challengerProfileAddress ?? '';
   const playerProfile = candidate.playerProfile ?? legacyProfile;
   if (typeof playerProfile !== 'string') throw new Error('Player Profile must be a string');
-  const defensiveRaiseOpponent = candidate.defensiveRaiseOpponent ?? '';
-  if (typeof defensiveRaiseOpponent !== 'string') throw new Error('Defensive raise opponent must be a wallet address');
   const walletAddress = candidate.walletAddress ?? '';
   if (typeof walletAddress !== 'string') throw new Error('Wallet address must be a string');
-  const rpcRequestsPerSecond = candidate.rpcRequestsPerSecond ?? 5;
+  const rpcRequestsPerSecond = candidate.rpcRequestsPerSecond ?? DEFAULT_SETTINGS.rpcRequestsPerSecond;
   if (!Number.isFinite(rpcRequestsPerSecond) || rpcRequestsPerSecond < 1 || rpcRequestsPerSecond > 10) {
     throw new Error('Fleet Rental Bot 2 RPC rate must be between 1 and 10 requests per second');
   }
@@ -137,7 +133,6 @@ export function validateSettings(value: unknown): AppSettings {
     useRpcLimiter: false,
     rpcUrl: candidate.rpcUrl,
     warmUpAddresses,
-    defensiveRaiseOpponent: defensiveRaiseOpponent.trim() ? requireSolanaAddress(defensiveRaiseOpponent.trim(), 'Defensive raise opponent') : '',
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
     ...fleetSender,

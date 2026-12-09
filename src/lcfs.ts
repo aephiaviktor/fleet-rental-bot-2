@@ -17,14 +17,15 @@ import {
 } from '@solana/kit';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import type { FleetContractSnapshot, FleetWatchEntry, WalletOwnership, WalletPosition } from './model.js';
-import { CLOCK_SYSVAR, createClosingSnapshotReader, deriveWalletPosition, loadRawContractSnapshot, mapContractSnapshot } from './protocol-snapshot.js';
+import { CLOCK_SYSVAR, createClosingSnapshotReader, deriveWalletPosition, loadRawContractSnapshot, mapContractSnapshot, type ClosingSnapshot } from './protocol-snapshot.js';
 import { planAtlasReservation, type AtlasReservationPlan } from './reservation-plan.js';
 import type { AppSettings } from './settings-store.js';
 import { resolveWalletOwnership } from './player-profile.js';
-import { buildUnsignedAtlasReservation, type UnsignedReservationInput } from './unsigned-reservation.js';
+import { buildUnsignedAtlasReservation, prepareAtlasReservationBuilder, type UnsignedReservationInput } from './unsigned-reservation.js';
 import { rentalSdk } from './rental-sdk.js';
-import { loadAtlasBalance, requiredAtlasFunding, withFundingLock, recordPendingFunding } from './funding.js';
+import { availableAtlasFromSnapshot, loadAtlasBalance, requiredAtlasFunding, withFundingLock, recordPendingFunding } from './funding.js';
 import { hasRecentOpponentBid } from './lcfs-opponent-history.js';
+import { withRpcDeadline } from './rpc-fetch-limiter.js';
 
 const HELIUS_SENDER_ENDPOINT = 'https://sender.helius-rpc.com/fast';
 const HELIUS_TIP_ACCOUNT = '4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE';
@@ -34,10 +35,14 @@ const LAMPORTS_PER_SOL = 1_000_000_000;
 const PREPARE_MARGIN_SECONDS = 25;
 const REFRESH_MARGIN_SECONDS = 5;
 const FINAL_CHECK_MARGIN_SECONDS = 2;
-const MIN_SEND_REMAINING_MS = 1_000;
+const DEFENSIVE_RAISE_OPPONENT = 'YAJqXkPnL1RhudMERrUZ23ekVt891dL41GaYxcyZ5Bm';
 const FINAL_STATE_READ_LEAD_MS = 500;
+const MAX_REACTIVE_SNAPSHOT_AGE_MS = 150;
 const DEFENSIVE_RAISE_LEAD_SECONDS = 5;
 const DEFENSIVE_RAISE_MULTIPLIER = 1.2;
+const YAJQ_ESTIMATED_MULTIPLIER = 1.11;
+const YAJQ_ESTIMATED_CUSHION_ATLAS = 100;
+const YAJQ_COUNTER_BID_FLOOR_MULTIPLIER = 1.25;
 
 export interface LcfsSchedule {
   prepareAtMs: number;
@@ -68,7 +73,7 @@ interface PreparedLcfsCandidate {
 }
 
 type LcfsSubmissionLane = 'primary' | 'reactive' | 'warm' | 'defensive-raise';
-type ReadyInspection = { raw: ContractSnapshot; mapped: FleetContractSnapshot; plan: Extract<LcfsReservationPlan, { kind: 'ready' }> };
+type ReadyInspection = { raw: ClosingSnapshot; mapped: FleetContractSnapshot; plan: Extract<LcfsReservationPlan, { kind: 'ready' }> };
 
 export interface WarmTransactionInput {
   warmUpAddress: string;
@@ -82,7 +87,7 @@ export interface LcfsDependencies {
   hasRecentOpponentBid?: typeof hasRecentOpponentBid;
   loadBalance?: typeof loadAtlasBalance;
   recordPendingFunding?: typeof recordPendingFunding;
-  fetchBundle?: (contractAddress: string, rpcUrl: string) => Promise<{ raw: ContractSnapshot; mapped: FleetContractSnapshot }>;
+  fetchBundle?: (contractAddress: string, rpcUrl: string) => Promise<{ raw: ClosingSnapshot; mapped: FleetContractSnapshot }>;
   resolveOwnedWallets?: (settings: AppSettings, rpcUrl: string) => Promise<WalletOwnership | string[]>;
   build?: (input: UnsignedReservationInput) => Promise<unknown>;
   prepareTransaction?: (instructions: Instruction[], settings: AppSettings, hotWalletSecret: string) => Promise<string>;
@@ -134,6 +139,11 @@ function roundedUpToWholeAtlas(value: number): number {
   return Math.ceil(roundedAtlas(value));
 }
 
+export function calculateYajqCounterBid(referenceBidAtlas: number, liveMinimumAtlas: number): number {
+  const predictedYajqBid = roundedUpToWholeAtlas(referenceBidAtlas * YAJQ_ESTIMATED_MULTIPLIER) + YAJQ_ESTIMATED_CUSHION_ATLAS;
+  return roundedUpToWholeAtlas(Math.max(predictedYajqBid * 1.10, referenceBidAtlas * YAJQ_COUNTER_BID_FLOOR_MULTIPLIER, liveMinimumAtlas));
+}
+
 export function planLcfsReservation(
   entry: FleetWatchEntry,
   snapshot: FleetContractSnapshot,
@@ -164,7 +174,7 @@ export function planLcfsReservation(
 function defensiveRaisePlan(inspection: ReadyInspection, entry: FleetWatchEntry, settings: AppSettings) {
   const { raw, mapped, plan } = inspection;
   const queued = raw.queuedRental?.data;
-  if (!plan.watchOnly || !settings.defensiveRaiseOpponent || !settings.walletAddress || !queued
+  if (!plan.watchOnly || !settings.walletAddress || !queued
     || mapped.reservationDefender !== settings.walletAddress || !mapped.reservationIdentity
     || mapped.reservationCurrency !== 'ATLAS' || mapped.reservationBidPoints !== 0
     || mapped.reservationBidAtlas == null || mapped.reservationBidAtlas <= 0) return null;
@@ -267,11 +277,13 @@ async function prepareOrRefreshCandidate(
   dependencies: LcfsDependencies,
   nowMs: number,
   opponentHasBid: () => Promise<boolean>,
+  warmPreparation: (inspection: ReadyInspection) => Promise<unknown>,
 ): Promise<CandidateRefreshResult> {
   const fetchBundle = dependencies.fetchBundle ?? loadBundle;
   const resolveOwnedWallets = dependencies.resolveOwnedWallets ?? resolveWalletOwnership;
   const inspected = await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, nowMs, fetchBundle, resolveOwnedWallets);
   if ('kind' in inspected) return inspected;
+  await warmPreparation(inspected);
   if (inspected.plan.watchOnly) {
     const defensive = defensiveRaisePlan(inspected, entry, settings);
     if (!defensive || !await opponentHasBid()) return { kind: 'candidate', candidate: null };
@@ -345,6 +357,8 @@ export async function executeLcfsAttempt(
   });
   const schedule = lcfsSchedule(expectedActiveRentalEndsAtMs, settings.lcfsLeadTimeSeconds);
   const defensiveSchedule = lcfsSchedule(expectedActiveRentalEndsAtMs, DEFENSIVE_RAISE_LEAD_SECONDS);
+  const yajqReferenceAtMs = defensiveSchedule.sendAtMs;
+  let yajqReferenceBid: number | null | undefined;
   const validateAccess = dependencies.validateAccess ?? (async () => undefined);
   let generation: string | undefined;
   let readClosingSnapshot: Awaited<ReturnType<typeof createClosingSnapshotReader>> | undefined;
@@ -354,7 +368,7 @@ export async function executeLcfsAttempt(
       return { raw, mapped: mapContractSnapshot(raw) };
     }
     const initial = await loadBundle(contract, rpcUrl);
-    readClosingSnapshot = await createClosingSnapshotReader(initial.raw, rpcUrl);
+    readClosingSnapshot = await createClosingSnapshotReader(initial.raw, rpcUrl, settings.walletAddress);
     return initial;
   });
   const fetchBundle: NonNullable<LcfsDependencies['fetchBundle']> = async (contract, rpcUrl) => {
@@ -392,15 +406,37 @@ export async function executeLcfsAttempt(
   };
 
   const candidateState: { value: PreparedLcfsCandidate | null } = { value: null };
+  let reservationBuilder: Promise<typeof buildUnsignedAtlasReservation> | undefined;
+  let transactionPreparer: { at: number; ready: ReturnType<typeof createSenderTransactionPreparer> } | undefined;
+  const warmTransactionPreparer = () => {
+    if (!transactionPreparer || now() - transactionPreparer.at > 35_000) {
+      transactionPreparer = { at: now(), ready: createSenderTransactionPreparer(settings, hotWalletSecret) };
+    }
+    return transactionPreparer.ready;
+  };
+  const attemptDeps: LcfsDependencies = {
+    ...dependencies, fetchBundle,
+    build: dependencies.build ?? (async input => (await (reservationBuilder ?? buildUnsignedAtlasReservation))(input)),
+    prepareTransaction: dependencies.prepareTransaction ?? (async instructions => (await (await warmTransactionPreparer())(instructions)).wire),
+  };
+  const warmPreparation = async (inspection: ReadyInspection) => {
+    if (!dependencies.build && !dependencies.fetchBundle) {
+      reservationBuilder ??= prepareAtlasReservationBuilder({
+        plan: inspection.plan, snapshot: inspection.raw, walletAddress: settings.walletAddress,
+        challengerProfile: settings.playerProfile, rpcUrl: settings.rpcUrl,
+      }).catch(() => buildUnsignedAtlasReservation);
+      await Promise.all([reservationBuilder, warmTransactionPreparer()]);
+    }
+  };
   const preparedSchedule = () => candidateState.value?.defensiveRaise ? defensiveSchedule : schedule;
   let opponentEvidence: Promise<boolean> | undefined;
   const opponentHasBid = () => opponentEvidence ??= (dependencies.hasRecentOpponentBid ?? hasRecentOpponentBid)(
-    settings.rpcUrl, entry.contractAddress, settings.defensiveRaiseOpponent,
+    settings.rpcUrl, entry.contractAddress, DEFENSIVE_RAISE_OPPONENT,
   ).catch(() => false);
   const refreshCandidate = async (forceAccessCheck: boolean): Promise<Extract<LcfsAttemptResult, { kind: 'blocked' }> | null> => {
     await validateAccess(forceAccessCheck);
     const refreshed = await prepareOrRefreshCandidate(
-      candidateState.value, entry, settings, hotWalletSecret, expectedActiveRentalEndsAtMs, { ...dependencies, fetchBundle }, chainNow(), opponentHasBid,
+      candidateState.value, entry, settings, hotWalletSecret, expectedActiveRentalEndsAtMs, attemptDeps, chainNow(), opponentHasBid, warmPreparation,
     );
     if (refreshed.kind === 'blocked') return refreshed;
     candidateState.value = refreshed.candidate;
@@ -408,6 +444,10 @@ export async function executeLcfsAttempt(
   };
 
   await waitForPhase('prepare', schedule.prepareAtMs);
+  if (!dependencies.loadBalance && !dependencies.fetchBundle) {
+    void withFundingLock(settings.walletAddress, () => withRpcDeadline(AbortSignal.timeout(2_500),
+      () => loadAtlasBalance(settings.walletAddress, settings.rpcUrl))).catch(() => undefined);
+  }
   let blocked = await refreshCandidate(false);
   if (blocked) return blocked;
   await waitForPhase('refresh', preparedSchedule().refreshAtMs);
@@ -425,6 +465,7 @@ export async function executeLcfsAttempt(
   await validateAccess(false);
   const sendInspection = await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets);
   if ('kind' in sendInspection) return sendInspection;
+  if (!candidateState.value && chainNow() >= yajqReferenceAtMs) yajqReferenceBid = sendInspection.mapped.reservationBidAtlas;
   if (sendInspection.plan.watchOnly) {
     const defensive = defensiveRaisePlan(sendInspection, entry, settings);
     if (!candidateState.value?.defensiveRaise || !defensive || candidateState.value.fingerprint !== defensive.fingerprint) {
@@ -434,26 +475,26 @@ export async function executeLcfsAttempt(
     const sendFingerprint = candidateFingerprint(sendInspection.mapped, sendInspection.plan);
     candidateState.value = candidateState.value?.fingerprint === sendFingerprint
       ? candidateState.value
-      : await buildCandidate(sendInspection, settings, hotWalletSecret, dependencies);
+      : await buildCandidate(sendInspection, settings, hotWalletSecret, attemptDeps);
   }
   if (chainNow() >= expectedActiveRentalEndsAtMs) return { kind: 'blocked', reason: 'Active rental ended during the final LCFS state check' };
 
   const submissions: Array<{ lane: LcfsSubmissionLane; signature: string; defender: string | null; bidAtlas: number }> = [];
-  const loadBalance = dependencies.loadBalance ?? loadAtlasBalance;
   const reportSkip = async (candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, detail: string) => {
     await dependencies.onSubmission?.({ lane, status: 'skipped', defender: candidate.defender, bidAtlas: candidate.bidAtlas,
       localMs: now(), chainMs: chainNow(), remainingMs: expectedActiveRentalEndsAtMs - chainNow(), detail });
     return null;
   };
-  const hasTime = () => chainNow() < expectedActiveRentalEndsAtMs - MIN_SEND_REMAINING_MS;
-  const submitCandidate = async (candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, tolerateFailure: boolean, earliestSendAtMs?: number) => {
+  const hasTime = () => chainNow() < expectedActiveRentalEndsAtMs;
+  const submitCandidate = async (candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, tolerateFailure: boolean,
+    earliestSendAtMs?: number, observation?: { inspection: ReadyInspection; atMs: number }) => {
     return withFundingLock(settings.walletAddress, async () => {
     try {
-      if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline: insufficient landing margin');
+      if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed before submission checks');
       // Funding is read before the final state check, so balance RPC latency
       // never leaves an unchecked defender/active rental behind it.
       const fundingStartedAt = now();
-      const available = await loadBalance(settings.walletAddress, settings.rpcUrl);
+      const separateBalance = dependencies.loadBalance ? await dependencies.loadBalance(settings.walletAddress, settings.rpcUrl) : undefined;
       const fundingCheckMs = now() - fundingStartedAt;
       if (earliestSendAtMs !== undefined) {
         const finalReadAtMs = earliestSendAtMs - FINAL_STATE_READ_LEAD_MS;
@@ -461,9 +502,19 @@ export async function executeLcfsAttempt(
       }
       if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed during funding check');
       const stateCheckStartedAt = now();
-      const fresh = await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets);
+      // The observed bid and balance came from the same bank. Reuse that read
+      // for an immediate counter, but refresh if preparation or lock waits took longer.
+      const fresh = observation?.inspection.raw.funding && !dependencies.loadBalance
+        && now() - observation.atMs <= MAX_REACTIVE_SNAPSHOT_AGE_MS
+        ? observation.inspection
+        : await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets);
       const finalStateCheckMs = now() - stateCheckStartedAt;
       if ('kind' in fresh) return reportSkip(candidate, lane, fresh.reason);
+      if (yajqReferenceBid === undefined && earliestSendAtMs === yajqReferenceAtMs) {
+        yajqReferenceBid = fresh.mapped.reservationBidAtlas;
+      }
+      const available = separateBalance !== undefined ? separateBalance
+        : fresh.raw.funding ? availableAtlasFromSnapshot(settings.walletAddress, fresh.raw.funding) : null;
       const defensive = candidate.defensiveRaise ? defensiveRaisePlan(fresh, entry, settings) : null;
       if (candidate.defensiveRaise && defensive?.fingerprint !== candidate.fingerprint) {
         return reportSkip(candidate, lane, 'Reservation changed during defensive raise preparation');
@@ -488,7 +539,7 @@ export async function executeLcfsAttempt(
       const signature = await (dependencies.submitPrepared
         ? dependencies.submitPrepared(candidate.wireTransaction)
         : submitPreparedToHelius(candidate.wireTransaction,
-          AbortSignal.timeout(Math.max(1, expectedActiveRentalEndsAtMs - sentChainMs - MIN_SEND_REMAINING_MS))));
+          AbortSignal.timeout(Math.max(1, expectedActiveRentalEndsAtMs - sentChainMs))));
       submissions.push({ lane, signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas });
       await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
         localMs: startedAt, chainMs: sentChainMs, remainingMs: expectedActiveRentalEndsAtMs - sentChainMs,
@@ -524,22 +575,27 @@ export async function executeLcfsAttempt(
   const sentStates = new Set<string>();
   if (primarySignature && candidateState.value) sentStates.add(candidateState.value.fingerprint);
   let warmCandidate: PreparedLcfsCandidate | null = null;
-  const pollMs = Math.max(100, dependencies.monitorIntervalMs ?? 250);
+  const pollMs = Math.max(100, dependencies.monitorIntervalMs ?? Math.ceil(1_000 / settings.rpcRequestsPerSecond));
+  let nextPollMs = chainNow() + pollMs;
   while (hasTime()) {
-    await waitUntil(Math.min(expectedActiveRentalEndsAtMs - MIN_SEND_REMAINING_MS, chainNow() + pollMs) - clockOffsetMs);
+    if (chainNow() < nextPollMs) await waitUntil(Math.min(expectedActiveRentalEndsAtMs, nextPollMs) - clockOffsetMs);
     if (!hasTime()) break;
+    nextPollMs = chainNow() + pollMs;
     let observed: Awaited<ReturnType<typeof fetchBundle>>;
     try { observed = await fetchBundle(entry.contractAddress, settings.rpcUrl); }
     catch { continue; } // A later fresh read may recover; do not use stale state.
+    const observedAtMs = now();
     if (!hasTime() || observed.mapped.activeRentalEndsAtMs !== expectedActiveRentalEndsAtMs
       || (generation !== undefined && observed.mapped.activeRentalIdentity !== generation)) break;
-    const observedPlan = planLcfsReservation(entry, observed.mapped, deriveWalletPosition(observed.mapped, owned), chainNow());
+    if (yajqReferenceBid === undefined && chainNow() >= yajqReferenceAtMs) yajqReferenceBid = observed.mapped.reservationBidAtlas;
+    const observedNowMs = Number.isFinite(observed.raw.nowSeconds) ? Math.max(chainNow(), observed.raw.nowSeconds * 1_000) : chainNow();
+    const observedPlan = planLcfsReservation(entry, observed.mapped, deriveWalletPosition(observed.mapped, owned), observedNowMs);
     if (observedPlan.kind === 'blocked' || observedPlan.watchOnly) { warmCandidate = null; continue; }
     const inspected = { ...observed, plan: observedPlan };
     const defender = inspected.mapped.reservationDefender;
     const fingerprint = candidateFingerprint(inspected.mapped, inspected.plan);
     if (sentStates.has(fingerprint)) continue;
-    const defensiveOpponent = defender === settings.defensiveRaiseOpponent;
+    const defensiveOpponent = defender === DEFENSIVE_RAISE_OPPONENT;
     const isWarm = defender !== null && !defensiveOpponent && warmSet.has(defender) && warmBase?.kind === 'ready';
     let candidate: PreparedLcfsCandidate;
     let lane: 'reactive' | 'warm' = isWarm ? 'warm' : 'reactive';
@@ -549,7 +605,7 @@ export async function executeLcfsAttempt(
       if (bidAtlas > entry.maximumReservationBidAtlas) continue;
       const warmFingerprint = `${fingerprint}:${bidAtlas}`;
       if (!warmCandidate || warmCandidate.fingerprint !== warmFingerprint) {
-        warmCandidate = await prepareWarmCandidate(defender, bidAtlas, inspected, settings, hotWalletSecret, dependencies);
+        warmCandidate = await prepareWarmCandidate(defender, bidAtlas, inspected, settings, hotWalletSecret, attemptDeps);
         warmCandidate.fingerprint = warmFingerprint;
       }
       if (chainNow() < warmAtMs) continue;
@@ -557,7 +613,11 @@ export async function executeLcfsAttempt(
       lane = 'warm';
     } else {
       warmCandidate = null;
-      candidate = await buildCandidate(inspected, settings, hotWalletSecret, dependencies);
+      const bidAtlas = defensiveOpponent && yajqReferenceBid != null
+        ? calculateYajqCounterBid(yajqReferenceBid, inspected.plan.bidAtlas)
+        : inspected.plan.bidAtlas;
+      if (bidAtlas > entry.maximumReservationBidAtlas) continue;
+      candidate = await buildCandidate({ ...inspected, plan: { ...inspected.plan, bidAtlas } }, settings, hotWalletSecret, attemptDeps);
     }
     } catch (error) {
       warmCandidate = null;
@@ -567,7 +627,7 @@ export async function executeLcfsAttempt(
       continue;
     }
     if (!hasTime()) { await reportSkip(candidate, lane, 'Rental deadline passed during counter preparation'); break; }
-    const signature = await submitCandidate(candidate, lane, true);
+    const signature = await submitCandidate(candidate, lane, true, undefined, { inspection: inspected, atMs: observedAtMs });
     if (signature) sentStates.add(fingerprint);
   }
 
@@ -660,23 +720,30 @@ export async function prepareSenderTransaction(
   settings: AppSettings,
   hotWalletSecret: string,
 ): Promise<{ wire: string; lastValidBlockHeight: bigint }> {
+  return (await createSenderTransactionPreparer(settings, hotWalletSecret))(instructions);
+}
+
+export async function createSenderTransactionPreparer(settings: AppSettings, hotWalletSecret: string) {
   const secret = decodeSecret(hotWalletSecret);
   try {
     if (secret.length !== 64) throw new Error('Hot wallet secret must contain exactly 64 bytes');
-    const signer = await createKeyPairSignerFromBytes(secret);
-    if (settings.walletAddress && signer.address !== settings.walletAddress) throw new Error('Signing wallet does not match configured wallet');
     const rpc = createSolanaRpc(settings.rpcUrl);
-    const lifetime = (await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send()).value;
+    const [signer, { value: lifetime }] = await Promise.all([
+      createKeyPairSignerFromBytes(secret), rpc.getLatestBlockhash({ commitment: 'confirmed' }).send(),
+    ]);
+    if (settings.walletAddress && signer.address !== settings.walletAddress) throw new Error('Signing wallet does not match configured wallet');
     const emptyMessage = createTransactionMessage({ version: 0 });
     const feePayerMessage = setTransactionMessageFeePayerSigner(signer, emptyMessage);
     const lifetimeMessage = setTransactionMessageLifetimeUsingBlockhash({
       blockhash: blockhash(lifetime.blockhash), lastValidBlockHeight: lifetime.lastValidBlockHeight,
     }, feePayerMessage);
-    const normalizedInstructions = normalizeInstructionSigners(instructions, signer);
-    const withInstructions = appendTransactionMessageInstructions([...lcfsFeeInstructions(settings, signer.address), ...normalizedInstructions], lifetimeMessage);
-    return {
-      wire: getBase64EncodedWireTransaction(await signTransactionMessageWithSigners(withInstructions)),
-      lastValidBlockHeight: lifetime.lastValidBlockHeight,
+    return async (instructions: Instruction[]) => {
+      const normalizedInstructions = normalizeInstructionSigners(instructions, signer);
+      const withInstructions = appendTransactionMessageInstructions([...lcfsFeeInstructions(settings, signer.address), ...normalizedInstructions], lifetimeMessage);
+      return {
+        wire: getBase64EncodedWireTransaction(await signTransactionMessageWithSigners(withInstructions)),
+        lastValidBlockHeight: lifetime.lastValidBlockHeight,
+      };
     };
   } finally {
     secret.fill(0);

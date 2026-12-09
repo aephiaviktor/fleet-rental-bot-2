@@ -50,17 +50,17 @@ test('ignores a corrupted cached row instead of blocking app startup', async () 
   }
 });
 
-test('shares a conservative five request-per-second limiter across instances', async () => {
+test('defaults to ten requests per second and can be lowered across instances', async () => {
   const database = await temporaryDatabase();
   try {
-    assert.equal(getRpcRequestsPerSecond(database.path), 5);
-    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000), { claimed: true, waitMs: 0 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000), { claimed: false, waitMs: 200 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 10_200), { claimed: true, waitMs: 0 });
-    setRpcRequestsPerSecond(database.path, 10);
     assert.equal(getRpcRequestsPerSecond(database.path), 10);
+    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000), { claimed: true, waitMs: 0 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000), { claimed: false, waitMs: 100 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 10_100), { claimed: true, waitMs: 0 });
+    setRpcRequestsPerSecond(database.path, 5);
+    assert.equal(getRpcRequestsPerSecond(database.path), 5);
     assert.deepEqual(tryClaimRpcSlot(database.path, 11_000), { claimed: true, waitMs: 0 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 11_000), { claimed: false, waitMs: 100 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 11_000), { claimed: false, waitMs: 200 });
   } finally {
     await database.cleanup();
   }
@@ -70,11 +70,11 @@ test('urgent LCFS work pauses normal refreshes without exceeding the shared rate
   const database = await temporaryDatabase();
   try {
     assert.deepEqual(tryClaimRpcSlot(database.path, 10_000, false), { claimed: true, waitMs: 0 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000, false), { claimed: false, waitMs: 200 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 10_000, false), { claimed: false, waitMs: 100 });
     deferNormalRpcUntil(database.path, 12_000);
     assert.deepEqual(tryClaimRpcSlot(database.path, 10_200, false), { claimed: false, waitMs: 1_800 });
     assert.deepEqual(tryClaimRpcSlot(database.path, 10_200, true), { claimed: true, waitMs: 0 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 10_200, true), { claimed: false, waitMs: 200 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 10_200, true), { claimed: false, waitMs: 100 });
   } finally {
     await database.cleanup();
   }
@@ -86,7 +86,7 @@ test('shares a 429 cooldown with all Fleet Rental Bot 2 instances', async () => 
     deferRpcUntil(database.path, 25_000);
     assert.deepEqual(tryClaimRpcSlot(database.path, 20_000), { claimed: false, waitMs: 5_000 });
     assert.deepEqual(tryClaimRpcSlot(database.path, 25_000), { claimed: true, waitMs: 0 });
-    assert.deepEqual(tryClaimRpcSlot(database.path, 25_000), { claimed: false, waitMs: 200 });
+    assert.deepEqual(tryClaimRpcSlot(database.path, 25_000), { claimed: false, waitMs: 100 });
   } finally {
     await database.cleanup();
   }

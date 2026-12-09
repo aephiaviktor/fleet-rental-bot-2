@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { FleetTableRow } from './model.js';
 
-const DEFAULT_RPC_REQUESTS_PER_SECOND = 5;
+const DEFAULT_RPC_REQUESTS_PER_SECOND = 10;
 const MIN_RPC_REQUESTS_PER_SECOND = 1;
 const MAX_RPC_REQUESTS_PER_SECOND = 10;
 const initializedDatabases = new Set<string>();

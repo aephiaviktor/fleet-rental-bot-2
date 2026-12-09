@@ -6,6 +6,7 @@ import type { FleetContractSnapshot, FleetWatchEntry, WalletPosition } from '../
 import {
   calculateSolanaClockOffsetMs,
   calculateWarmUpBid,
+  calculateYajqCounterBid,
   evaluateLcfsEligibility,
   executeLcfsAttempt,
   lcfsAttemptKey,
@@ -33,19 +34,15 @@ const snapshot: FleetContractSnapshot = {
 const position: WalletPosition = { status: 'none', atlasLocked: 0, reservedAtMs: null };
 const opponent = 'YAJqXkPnL1RhudMERrUZ23ekVt891dL41GaYxcyZ5Bm';
 
-test('LCFS defensive raise is opt-in and validates the opponent wallet', () => {
-  const { defensiveRaiseOpponent, ...oldSettings } = DEFAULT_SETTINGS;
-  assert.equal(defensiveRaiseOpponent, '');
-  assert.equal(validateSettings(oldSettings).defensiveRaiseOpponent, '');
-  assert.equal(validateSettings({ ...oldSettings, defensiveRaiseOpponent: ` ${opponent} ` }).defensiveRaiseOpponent, opponent);
-  assert.throws(() => validateSettings({ ...oldSettings, defensiveRaiseOpponent: 'invalid' }), /Defensive raise opponent/);
+test('LCFS settings ignore the legacy defensive raise opponent field', () => {
+  const validated = validateSettings({ ...DEFAULT_SETTINGS, defensiveRaiseOpponent: 'old-value' });
+  assert.equal('defensiveRaiseOpponent' in validated, false);
 });
 
 for (const scenario of [
   { name: 'prior bid from the opponent while another wallet rents the fleet', send: true },
   { name: 'no prior bid from the opponent', noHistory: true, send: false },
   { name: 'opponent history unavailable', historyError: true, send: false },
-  { name: 'no opt-in', opponentAddress: '', send: false },
   { name: 'bid above the cap', cap: 5_917, send: false },
   { name: 'reservation changed before funding completed', changeReservation: true, send: false },
   { name: 'reservation held by another wallet on the profile', defender: 'other-owned-wallet', send: false },
@@ -75,7 +72,6 @@ for (const scenario of [
       ...DEFAULT_SETTINGS,
       walletAddress: 'our-signer',
       playerProfile: 'our-profile',
-      defensiveRaiseOpponent: scenario.opponentAddress ?? opponent,
       lcfsLeadTimeSeconds: 8,
     }, 'unused-in-mock', undefined, {
       now: () => nowMs,
@@ -107,7 +103,7 @@ for (const scenario of [
     assert.deepEqual(sentAt, scenario.send ? [95_000] : []);
     assert.deepEqual(lanes, scenario.send ? ['defensive-raise'] : []);
     assert.deepEqual(prepared, scenario.send || scenario.changeReservation ? [{ bid: 5_918, duration: 172_800 }] : []);
-    assert.equal(historyChecks, scenario.opponentAddress === '' || scenario.cap || scenario.defender ? 0 : 1);
+    assert.equal(historyChecks, scenario.cap || scenario.defender ? 0 : 1);
   });
 }
 
@@ -577,6 +573,25 @@ function closingFixture(overrides: Partial<import('../src/lcfs.js').LcfsDependen
       'test-only-secret', undefined, deps, 100_000) };
 }
 
+test('YAJq counter uses the rounded estimate, the 25% floor, and the live minimum', () => {
+  assert.equal(calculateYajqCounterBid(284, 367), 458);
+  assert.equal(calculateYajqCounterBid(4_931, 5_990), 6_164);
+  assert.equal(calculateYajqCounterBid(4_931, 7_161), 7_161);
+});
+
+test('a closing YAJq counter uses the T-5 bid and respects Max Bid', async () => {
+  for (const [reference, incoming, expected] of [[100, 131, ['bid-110', 'bid-233']], [400, 450, ['bid-440']]] as const) {
+    const f = closingFixture();
+    f.setDefender('initial', reference);
+    f.deps.fetchBundle = async () => {
+      if (f.time() >= 98_000 && f.sent.length === 1) f.setDefender(opponent, incoming);
+      return { raw: {} as never, mapped: f.live() };
+    };
+    await f.run();
+    assert.deepEqual(f.sent.map(x => x.wire), expected);
+  }
+});
+
 test('warm lane submits only for the observed opponent, never blindly for other configured wallets', async () => {
   const f = closingFixture({}, ['opponent-A', 'opponent-B']);
   f.deps.fetchBundle = async () => {
@@ -627,6 +642,25 @@ test('slow reactive preparation and slow intent persistence both stop at the dea
     } else f.deps.recordIntent = async () => { f.setTime(100_100); };
     await f.run();
     assert.equal(f.sent.length, phase === 'reactive' ? 1 : 0);
+  }
+});
+
+test('a late reactive counter can send at T-800 ms and stops at expiry', async () => {
+  for (const preparationMs of [1_200, 2_000]) {
+    const f = closingFixture();
+    f.deps.fetchBundle = async () => {
+      if (f.time() >= 98_000 && f.sent.length === 1) f.setDefender('opponent');
+      return { raw: {} as never, mapped: f.live() };
+    };
+    const build = f.deps.build!;
+    f.deps.build = async input => {
+      if (f.sent.length) f.setTime(f.time() + preparationMs);
+      return build(input);
+    };
+    await f.run();
+    assert.deepEqual(f.sent, preparationMs === 1_200
+      ? [{ wire: 'bid-110', at: 95_000 }, { wire: 'bid-132', at: 99_200 }]
+      : [{ wire: 'bid-110', at: 95_000 }]);
   }
 });
 

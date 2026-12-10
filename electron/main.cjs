@@ -429,6 +429,9 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
             validateAccess: (force = false) => requireAephiaAccess(force),
             onTiming: async event => {
               await recordLcfsAttempt(`timing:${key}:${event.phase}`, 'timing', JSON.stringify(event));
+              if (event.phase === 'closing-reference') {
+                emitLcfsStatus(entry.id, 'scheduled', `Closing bids for ${latestEntry.label}; send target ${new Date(decision.plan.activeRentalEndsAtMs - 1_000).toLocaleTimeString()}`);
+              }
             },
             onSubmission: async event => {
               if (event.status === 'submitted' && event.signature) {

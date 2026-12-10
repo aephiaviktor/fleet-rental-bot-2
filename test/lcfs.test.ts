@@ -39,74 +39,6 @@ test('LCFS settings ignore the legacy defensive raise opponent field', () => {
   assert.equal('defensiveRaiseOpponent' in validated, false);
 });
 
-for (const scenario of [
-  { name: 'prior bid from the opponent while another wallet rents the fleet', send: true },
-  { name: 'no prior bid from the opponent', noHistory: true, send: false },
-  { name: 'opponent history unavailable', historyError: true, send: false },
-  { name: 'bid above the cap', cap: 5_917, send: false },
-  { name: 'reservation changed before funding completed', changeReservation: true, send: false },
-  { name: 'reservation held by another wallet on the profile', defender: 'other-owned-wallet', send: false },
-]) {
-  test(`LCFS defensive raise: ${scenario.name}`, async () => {
-    let nowMs = 60_000;
-    let reservationIdentity = 'current-reservation';
-    const fleet = { ...entry, requestedDurationSeconds: 86400, maximumReservationBidAtlas: scenario.cap ?? 6_500 };
-    const current = {
-      ...snapshot,
-      activeRentalEndsAtMs: 100_000,
-      reservationDefender: scenario.defender ?? 'our-signer',
-      reservationBidAtlas: 4_931,
-      reservationBidPoints: 0,
-      minimumTakeoverBidAtlas: 5_417,
-      projectedExpiryTakeoverBidAtlas: 5_424.1,
-    };
-    const raw = {
-      activeRental: { data: { borrower: 'other-renter' } },
-      queuedRental: { data: { startTime: 50n, endTime: 172_850n } },
-    } as never;
-    const prepared: Array<{ bid: number; duration: number }> = [];
-    const sentAt: number[] = [];
-    const lanes: string[] = [];
-    let historyChecks = 0;
-    const result = await executeLcfsAttempt(fleet, {
-      ...DEFAULT_SETTINGS,
-      walletAddress: 'our-signer',
-      playerProfile: 'our-profile',
-      lcfsLeadTimeSeconds: 8,
-    }, 'unused-in-mock', undefined, {
-      now: () => nowMs,
-      waitUntil: async (target) => { nowMs = target; },
-      fetchBundle: async () => ({ raw, mapped: { ...current, reservationIdentity } }),
-      resolveOwnedWallets: async () => ['our-signer', 'other-owned-wallet'],
-      hasRecentOpponentBid: async (_, contract, wallet) => {
-        historyChecks += 1;
-        assert.equal(contract, fleet.contractAddress);
-        assert.equal(wallet, opponent);
-        if (scenario.historyError) throw new Error('RPC history unavailable');
-        return !scenario.noHistory;
-      },
-      loadBalance: async () => {
-        if (scenario.changeReservation) reservationIdentity = 'replacement-reservation';
-        return 6_118;
-      },
-      build: async ({ plan }) => {
-        if (plan.kind === 'ready') prepared.push({ bid: plan.bidAtlas, duration: plan.requestedDurationSeconds });
-        return [];
-      },
-      prepareTransaction: async () => 'unsigned-test-placeholder',
-      recordPendingFunding: () => {},
-      submitPrepared: async () => { sentAt.push(nowMs); return 'test-signature'; },
-      onSubmission: ({ lane, status }) => { if (status === 'submitted') lanes.push(lane); },
-      monitorAfterPrimary: true,
-    }, 100_000);
-    assert.equal(result.kind, scenario.send ? 'submitted' : 'blocked');
-    assert.deepEqual(sentAt, scenario.send ? [95_000] : []);
-    assert.deepEqual(lanes, scenario.send ? ['defensive-raise'] : []);
-    assert.deepEqual(prepared, scenario.send || scenario.changeReservation ? [{ bid: 5_918, duration: 172_800 }] : []);
-    assert.equal(historyChecks, scenario.cap || scenario.defender ? 0 : 1);
-  });
-}
-
 test('LCFS settings default to five seconds and migrate shorter legacy lead times', () => {
   assert.equal(DEFAULT_SETTINGS.lcfsLeadTimeSeconds, 5);
   const legacy = { ...DEFAULT_SETTINGS } as Partial<typeof DEFAULT_SETTINGS>;
@@ -579,14 +511,104 @@ test('YAJq counter uses the rounded estimate, the 25% floor, and the live minimu
   assert.equal(calculateYajqCounterBid(4_931, 7_161), 7_161);
 });
 
-test('a closing YAJq counter uses the T-5 bid and respects Max Bid', async () => {
-  for (const [reference, incoming, expected] of [[100, 131, ['bid-110', 'bid-233']], [400, 450, ['bid-440']]] as const) {
-    const f = closingFixture();
-    f.setDefender('initial', reference);
-    f.deps.fetchBundle = async () => {
-      if (f.time() >= 98_000 && f.sent.length === 1) f.setDefender(opponent, incoming);
-      return { raw: {} as never, mapped: f.live() };
-    };
+function pairFixture({
+  warmUpAddresses = [] as string[],
+  recentRenter = null as string | null,
+  initialDefender = 'initial',
+  initialBid = 100,
+  nextDefender = undefined as string | undefined,
+  nextBid = undefined as number | undefined,
+  balance = 100_000,
+  lateCheck = false,
+} = {}) {
+  const f = closingFixture({ findRecentWarmUpRenter: async () => recentRenter }, warmUpAddresses);
+  const reads: number[] = [];
+  const bids: Array<{ defender: string; bid: number; at: number }> = [];
+  f.setDefender(initialDefender, initialBid);
+  f.deps.fetchBundle = async () => {
+    reads.push(f.time());
+    if (f.time() >= 98_000) {
+      f.setDefender(nextDefender ?? initialDefender, nextBid ?? initialBid);
+      if (lateCheck) f.setTime(100_000);
+    }
+    const mapped = f.live();
+    return { raw: { queuedRental: { data: {
+      borrower: mapped.reservationDefender,
+      borrowerState: mapped.reservationDefender,
+      startTime: 50n, endTime: 86_450n,
+    } } } as never, mapped };
+  };
+  f.deps.loadBalance = async () => balance;
+  f.deps.build = async ({ plan, snapshot }) => {
+    assert.equal(plan.kind, 'ready');
+    const defender = String(snapshot.queuedRental?.data.borrower);
+    bids.push({ defender, bid: plan.bidAtlas, at: f.time() });
+    return [defender + ':' + plan.bidAtlas];
+  };
+  return { ...f, reads, bids };
+}
+
+test('verified YAJq fleet prepares two alternatives at T-5, validates at T-2, and starts both at T-1', async () => {
+  const f = pairFixture();
+  f.deps.hasRecentOpponentBid = async () => true;
+  let activeSubmissions = 0;
+  let concurrentlyStarted = false;
+  const submit = f.deps.submitPrepared!;
+  f.deps.submitPrepared = async wire => {
+    activeSubmissions += 1;
+    concurrentlyStarted ||= activeSubmissions === 2;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    activeSubmissions -= 1;
+    return submit(wire);
+  };
+  assert.equal((await f.run()).kind, 'submitted');
+  assert.deepEqual(f.reads, [70_000, 95_000, 98_000]);
+  assert.deepEqual(f.bids, [
+    { defender: 'initial', bid: 112, at: 95_000 },
+    { defender: opponent, bid: 233, at: 95_000 },
+  ]);
+  assert.deepEqual(f.sent, [{ wire: 'bid-initial:112', at: 99_000 }, { wire: `bid-${opponent}:233`, at: 99_000 }]);
+  assert(concurrentlyStarted);
+});
+
+test('the verified warm-up renter gets the alternate branch and T-2 replaces or reprices stale candidates', async () => {
+  const warmRenter = entry.contractAddress;
+  const f = pairFixture({ warmUpAddresses: [warmRenter], recentRenter: warmRenter, nextDefender: 'third-wallet', nextBid: 150 });
+  assert.equal((await f.run()).kind, 'submitted');
+  assert.deepEqual(f.bids.filter(bid => bid.at === 98_000), [
+    { defender: 'third-wallet', bid: 168, at: 98_000 },
+    { defender: warmRenter, bid: 294, at: 98_000 },
+  ]);
+  assert.deepEqual(f.sent, [{ wire: 'bid-third-wallet:168', at: 99_000 }, { wire: `bid-${warmRenter}:294`, at: 99_000 }]);
+});
+
+test('sends one candidate for YAJq if he already holds at T-2, using the higher live minimum', async () => {
+  const f = pairFixture({ nextDefender: opponent, nextBid: 300 });
+  f.deps.hasRecentOpponentBid = async () => true;
+  assert.equal((await f.run()).kind, 'submitted');
+  assert.deepEqual(f.sent, [{ wire: `bid-${opponent}:336`, at: 99_000 }]);
+});
+
+test('prepares an opening bid and an opponent bid when the queue is empty', async () => {
+  const warmRenter = entry.contractAddress;
+  const f = pairFixture({ warmUpAddresses: [warmRenter], recentRenter: warmRenter });
+  f.deps.fetchBundle = async () => ({
+    raw: { activeRental: { data: { borrower: 'current-renter' } }, queuedRental: null } as never,
+    mapped: { ...f.live(), reservationDefender: null, reservationBidAtlas: null,
+      minimumTakeoverBidAtlas: 100, projectedExpiryTakeoverBidAtlas: 100 },
+  });
+  assert.equal((await f.run()).kind, 'submitted');
+  assert.deepEqual(f.sent, [{ wire: 'bid-undefined:100', at: 99_000 }, { wire: `bid-${warmRenter}:233`, at: 99_000 }]);
+});
+
+test('a closing pair respects Max Bid, funding, and the rental deadline', async () => {
+  for (const [options, expected] of [
+    [{ initialBid: 400, nextBid: 400 }, ['bid-initial:448']],
+    [{ balance: 220 }, ['bid-initial:112']],
+    [{ lateCheck: true }, []],
+  ] as const) {
+    const f = pairFixture(options);
+    f.deps.hasRecentOpponentBid = async () => true;
     await f.run();
     assert.deepEqual(f.sent.map(x => x.wire), expected);
   }

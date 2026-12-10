@@ -40,3 +40,27 @@ export async function hasRecentOpponentBid(rpcUrl: string, contractAddress: stri
   }
   return false;
 }
+
+/** Use the active rental index because automatic promotion may omit the incoming borrower's state. */
+export async function findRecentWarmUpRenter(rpcUrl: string, contractAddress: string, wallets: readonly string[]): Promise<string | null> {
+  if (!wallets.length) return null;
+  const rpc = createSolanaRpc(rpcUrl);
+  const abortSignal = AbortSignal.timeout(HISTORY_TIMEOUT_MS);
+  const activeRental = await rentalSdk().deriveActiveRental(address(contractAddress), NEXT_GEN_SRSLY_PROGRAM_ID);
+  const signatures = await rpc.getSignaturesForAddress(activeRental, { commitment: 'finalized', limit: CONTRACT_HISTORY_LIMIT }).send({ abortSignal });
+  const warmUpWallets = new Set(wallets);
+  const candidates = signatures.filter(row => row.err === null);
+  for (let i = 0; i < candidates.length; i += 4) {
+    const matches = await Promise.all(candidates.slice(i, i + 4).map(async ({ signature }) => {
+      const tx = await rpc.getTransaction(signature, { commitment: 'finalized', encoding: 'json', maxSupportedTransactionVersion: 0 }).send({ abortSignal });
+      if (tx?.meta?.err !== null || !tx.meta.logMessages) return null;
+      const events = parseAnchorEvents(tx.meta.logMessages, NEXT_GEN_SRSLY_PROGRAM_ID, tx.slot, signature);
+      const rental = events.reverse().find(event => (event.type === 'RentalAccepted' || event.type === 'RentalClosed')
+        && event.contract === contractAddress && event.rentalState === activeRental && warmUpWallets.has(event.borrower));
+      return rental && 'borrower' in rental ? rental.borrower : null;
+    }));
+    const renter = matches.find(match => match !== null);
+    if (renter) return renter;
+  }
+  return null;
+}

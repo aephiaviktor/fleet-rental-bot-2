@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import { nextBonusCheck } from '../src/bonus-schedule.js';
-import { clearPendingBonusBid, loadBonusSchedule, loadBonusSettings, readPendingBonusBid, saveBonusSchedule, saveBonusSettings, savePendingBonusBid } from '../src/bonus-store.js';
+import { bonusMarketCacheKey, clearPendingBonusBid, loadBonusMarketCache, loadBonusSchedule, loadBonusSettings, readPendingBonusBid, saveBonusMarketCache, saveBonusSchedule, saveBonusSettings, savePendingBonusBid, type BonusMarketCacheData } from '../src/bonus-store.js';
 import { BONUS_OVERBID_MIN_REMAINING_MS, ourBonusDefender, planBonusReservation, selectBonusEntries } from '../src/bonus-strategy.js';
 import type { FleetContractSnapshot, FleetWatchEntry } from '../src/model.js';
 
@@ -27,6 +27,31 @@ const snapshot: FleetContractSnapshot = {
   projectedExpiryTakeoverBidAtlas: null, reservationCreatedAtMs: null,
   fleetWeight: 1, basePointsPerDay: 1, effectivePointsPerDay: 1,
 };
+
+test('restores market rows, verified zero demand, and newer FCFS observations for the same settings', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'rental-market-cache-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rpcUrl = 'https://rpc.example.test/?api-key=test-secret';
+  const key = bonusMarketCacheKey(profile, wallet, rpcUrl);
+  const demand = { contractAddress, revision: 'previous-rental', createdAt: 1 };
+  const row = { contractAddress, fleetName: 'Fleet', rate: 3_000, minimumSeconds: 86_400, endsAtMs: endsAt, bidAtlas: 3_000, position: 'empty' as const, demand };
+  const cache: BonusMarketCacheData = {
+    market: { faction: 'MUD', fetchedAtMs: endsAt - 60_000, rows: [row] },
+    proofs: { [contractAddress]: { contract: contractAddress, revision: demand.revision,
+      diagnostic: { status: 'verified', transactionsScanned: 10, wallets: 0, bids: [], start: 10, end: 20, closedAt: 20, closeSignature: 'test-signature' } } },
+    observations: { [contractAddress]: { ...row, faction: 'MUD', checkedAtMs: endsAt + 10_000,
+      endsAtMs: endsAt + 86_400_000, position: 'ours', demand: { ...demand, revision: 'new-rental' } } },
+  };
+  await saveBonusMarketCache(directory, key, cache);
+  assert.deepEqual(await loadBonusMarketCache(directory, key), cache);
+  for (const otherKey of [bonusMarketCacheKey(wallet, wallet, rpcUrl), bonusMarketCacheKey(profile, profile, rpcUrl),
+    bonusMarketCacheKey(profile, wallet, 'https://other.example.test')]) {
+    assert.equal((await loadBonusMarketCache(directory, otherKey)).market, null);
+  }
+  const files = await readdir(path.join(directory, 'bonus-market-v1'));
+  assert.deepEqual(files, [`${key}.json`]);
+  assert.doesNotMatch(await readFile(path.join(directory, 'bonus-market-v1', files[0]), 'utf8'), /test-secret/);
+});
 
 test('an open slot uses the minimum contract duration and one day of rent as premium, even in the final 24 hours', () => {
   const plan = planBonusReservation(entry, rule, snapshot, false, endsAt - 30_000);

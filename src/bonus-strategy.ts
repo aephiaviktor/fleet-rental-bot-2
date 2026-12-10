@@ -145,7 +145,10 @@ export async function pollBonusFleets(contracts: string[], rpcUrl: string, facti
       if (fleet && fleet.faction !== FACTION_IDS[faction]) outsideFaction.add(contract.address);
       return fleet?.faction === FACTION_IDS[faction];
     });
-    for (const [contract, snapshot] of await readBonusSnapshots(rpc, matched, config, nowSeconds, receivedAtMs)) fleets.set(contract, snapshot);
+    for (const [contract, fleet] of await readBonusSnapshots(rpc, matched, config, nowSeconds, receivedAtMs)) {
+      fleet.snapshot.fleetName = metadata.get(fleet.raw.contract.data.fleet)?.name;
+      fleets.set(contract, fleet);
+    }
   }
   return { fleets, outsideFaction };
 }

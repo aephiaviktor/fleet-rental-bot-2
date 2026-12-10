@@ -20,8 +20,9 @@ let bonusTimer = null;
 let bonusPolling = false;
 let bonusGeneration = 0;
 let bonusStatus = { profile: '', rows: {}, message: '' };
+let bonusStatusScope = null;
 let bonusSchedule = null;
-let bonusMarketCache = null;
+const bonusMarketCaches = new Map();
 let aephiaAccessState = { status: 'unknown', message: 'Aephia API key validation required.', checkedAt: 0, tokenKey: '' };
 let aephiaValidationTimer = null;
 const LATEST_RELEASE_URL = 'https://api.github.com/repos/aephiaviktor/fleet-rental-bot-2/releases/latest';
@@ -237,24 +238,42 @@ function refreshBonusStrategy() {
   scheduleBonusPoll();
 }
 
+async function getBonusMarketCache(settings) {
+  const { bonusMarketCacheKey, loadBonusMarketCache, saveBonusMarketCache } = await domainModule('bonus-store');
+  const directory = app.getPath('userData');
+  const key = bonusMarketCacheKey(settings.playerProfile, settings.walletAddress, settings.rpcUrl);
+  if (!bonusMarketCaches.has(key)) {
+    const cache = { key, ready: loadBonusMarketCache(directory, key), pending: null, writing: Promise.resolve() };
+    cache.save = () => {
+      cache.writing = cache.writing.catch(() => {}).then(async () => saveBonusMarketCache(directory, key, await cache.ready));
+      return cache.writing;
+    };
+    bonusMarketCaches.set(key, cache);
+  }
+  return bonusMarketCaches.get(key);
+}
+
 async function pollBonusStrategy() {
   bonusPolling = true;
   const generation = bonusGeneration;
   const current = () => generation === bonusGeneration && mainWindow && !mainWindow.isDestroyed();
   const status = { profile: '', rows: {}, message: '' };
   let schedule = null;
+  let marketCache = null;
+  const observed = {};
   let nextPollAtMs = Infinity;
   const publish = () => {
     if (!current()) return;
     bonusStatus = { ...status, rows: { ...status.rows } };
+    bonusStatusScope = marketCache?.key ?? null;
     mainWindow.webContents.send('bonus:status', bonusStatus);
   };
   try {
     const [{ loadBonusSettings, loadBonusSchedule, saveBonusSchedule }, { loadWatchlist }, settings,
       { nextBonusCheck }, { selectBonusEntries, resolveBonusFaction, pollBonusFleets, chainNow,
-        bonusReservationPosition, planBonusReservation, executeBonusBid }] = await Promise.all([
+        bonusReservationPosition, planBonusReservation, executeBonusBid }, { bonusDemandContext }] = await Promise.all([
       domainModule('bonus-store'), domainModule('watchlist-store'), loadRuntimeSettings(),
-      domainModule('bonus-schedule'), domainModule('bonus-strategy'),
+      domainModule('bonus-schedule'), domainModule('bonus-strategy'), domainModule('bonus-demand'),
     ]);
     const directory = app.getPath('userData');
     status.profile = settings.playerProfile;
@@ -269,6 +288,7 @@ async function pollBonusStrategy() {
       return;
     }
     const { playerProfile: profile, walletAddress: wallet } = settings;
+    marketCache = await getBonusMarketCache(settings);
     const key = `${profile}:${wallet}`;
     const previous = bonusSchedule?.key === key ? bonusSchedule.checks : await loadBonusSchedule(directory, profile, wallet);
     if (!current()) return;
@@ -284,7 +304,7 @@ async function pollBonusStrategy() {
         due.push(candidate);
         checks.set(contractAddress, nextBonusCheck(startedAtMs, null, check, true));
       }
-      if (bonusStatus.profile === profile && bonusStatus.rows[contractAddress]) {
+      if (bonusStatusScope === marketCache.key && bonusStatus.rows[contractAddress]) {
         status.rows[contractAddress] = bonusStatus.rows[contractAddress];
       }
     }
@@ -314,6 +334,7 @@ async function pollBonusStrategy() {
       if (outsideFaction.has(contract)) {
         checks.set(contract, nextBonusCheck(checkedAtMs, null));
         status.rows[contract] = { status: 'waiting', detail: `Fleet outside ${faction}` };
+        observed[contract] = null;
         continue;
       }
       if (!fleet) {
@@ -329,11 +350,13 @@ async function pollBonusStrategy() {
       const position = bonusReservationPosition(fleet.raw, settings);
       const plan = planBonusReservation(entry, rule, snapshot, position === 'ours', nowMs);
       const row = {
-        faction, checkedAtMs, position,
+        contractAddress: contract, fleetName: snapshot.fleetName || entry.label, faction, checkedAtMs, position,
+        demand: bonusDemandContext(fleet.raw),
         rate: snapshot.rentalRateAtlasPerDay, minimumSeconds: snapshot.minimumDurationSeconds,
-        endsAtMs: snapshot.activeRentalEndsAtMs, bidAtlas: plan.kind === 'ready' ? plan.bidAtlas : null,
+        endsAtMs: snapshot.activeRentalEndsAtMs, bidAtlas: plan.kind === 'ready' ? plan.bidAtlas : snapshot.currentMinimumBidAtlas,
         requiredAtlas: plan.kind === 'ready' ? plan.requiredAtlas : null,
       };
+      observed[contract] = row;
       try {
         const outcome = await withRpcDeadline(AbortSignal.timeout(15_000), () => executeBonusBid(
           entry, rule, fleet, { ...settings, faction }, directory, historyDatabasePath(), async () => {
@@ -364,6 +387,14 @@ async function pollBonusStrategy() {
         try { await schedule.save(); }
         catch { status.message = 'FCFS could not save the next check times for restart.'; }
       }
+    }
+    if (current() && marketCache && Object.keys(observed).length) {
+      const { observations } = await marketCache.ready;
+      for (const [contract, row] of Object.entries(observed)) {
+        if (row === null) delete observations[contract];
+        else observations[contract] = row;
+      }
+      void marketCache.save().catch(() => {});
     }
     publish();
     bonusPolling = false;
@@ -696,38 +727,44 @@ ipcMain.handle('bonus:load', async event => {
   requireTrustedUpdaterRenderer(event);
   const [{ loadBonusSettings }, settings] = await Promise.all([domainModule('bonus-store'), loadRuntimeSettings()]);
   const profile = settings.playerProfile;
+  const cache = await getBonusMarketCache(settings);
   return {
     profile, configuration: await loadBonusSettings(app.getPath('userData'), profile),
-    status: bonusStatus.profile === profile ? bonusStatus : null,
+    status: bonusStatusScope === cache.key ? bonusStatus : null,
   };
 });
 
-ipcMain.handle('bonus:market', async (event, refresh) => {
+ipcMain.handle('bonus:market', async (event, refresh, cachedOnly) => {
   await requireAephiaAccess();
   requireTrustedUpdaterRenderer(event);
-  const { rpcUrl, playerProfile: profile, walletAddress } = await loadRuntimeSettings();
+  const settings = await loadRuntimeSettings();
+  const { rpcUrl, playerProfile: profile, walletAddress } = settings;
   if (!profile) return { rows: [], faction: null, error: 'Configure a Player Profile in Settings to scan its faction.' };
-  const [{ discoverBonusMarket, resolveBonusFaction }, { withRpcDeadline }] = await Promise.all([
-    domainModule('bonus-strategy'), domainModule('rpc-fetch-limiter'),
-  ]);
-  const faction = await withRpcDeadline(AbortSignal.timeout(10_000), () => resolveBonusFaction(profile, rpcUrl)).catch(() => null);
-  if (!faction) return { rows: [], faction: null, error: 'The Player Profile faction could not be verified. Check the profile and configured RPC.' };
-  if (bonusMarketCache?.rpcUrl !== rpcUrl || bonusMarketCache.faction !== faction
-    || bonusMarketCache.profile !== profile || bonusMarketCache.walletAddress !== walletAddress) {
-    bonusMarketCache = { rpcUrl, faction, profile, walletAddress, report: null, pending: null };
-  }
-  const cache = bonusMarketCache;
+  const [cache, { BONUS_MARKET_CACHE_MS }] = await Promise.all([getBonusMarketCache(settings), domainModule('bonus-store')]);
+  const data = await cache.ready;
+  const response = (error = null) => ({
+    rows: [], faction: null, ...data.market, error,
+    nextScanAtMs: error ? Date.now() + 5 * 60_000 : (data.market?.fetchedAtMs ?? 0) + BONUS_MARKET_CACHE_MS,
+    proofs: data.proofs, observations: data.observations,
+  });
+  if (cachedOnly === true) return data.market ? response() : null;
   if (cache.pending) return cache.pending;
-  if (refresh !== true && cache.report && Date.now() - cache.report.fetchedAtMs < 55_000) return cache.report;
+  if (refresh !== true && data.market && Date.now() - data.market.fetchedAtMs < BONUS_MARKET_CACHE_MS) return response();
   cache.pending = (async () => {
     try {
+      const [{ discoverBonusMarket, resolveBonusFaction }, { withRpcDeadline }] = await Promise.all([
+        domainModule('bonus-strategy'), domainModule('rpc-fetch-limiter'),
+      ]);
+      const faction = await withRpcDeadline(AbortSignal.timeout(10_000), () => resolveBonusFaction(profile, rpcUrl)).catch(() => null);
+      if (!faction) return response('The Player Profile faction could not be verified. Check the profile and configured RPC.');
       const rows = await withRpcDeadline(AbortSignal.timeout(120_000), () => discoverBonusMarket(
         rpcUrl, faction, { playerProfile: profile, walletAddress },
       ));
-      cache.report = { rows, faction, fetchedAtMs: Date.now(), error: null };
-      return cache.report;
+      data.market = { rows, faction, fetchedAtMs: Date.now() };
+      await cache.save().catch(() => {});
+      return response();
     } catch {
-      return { rows: cache.report?.rows ?? [], faction, fetchedAtMs: cache.report?.fetchedAtMs ?? null, error: 'Market scan unavailable. Check the configured RPC.' };
+      return response('Market scan unavailable. Check the configured RPC.');
     } finally {
       cache.pending = null;
     }
@@ -739,21 +776,36 @@ ipcMain.handle('bonus:demand', async (event, profile, contracts) => {
   await requireAephiaAccess();
   requireTrustedUpdaterRenderer(event);
   const settings = await loadRuntimeSettings();
-  const cache = bonusMarketCache;
-  if (profile !== settings.playerProfile || cache?.rpcUrl !== settings.rpcUrl || cache.profile !== profile || !cache.report) return [];
+  if (profile !== settings.playerProfile) return [];
   if (!Array.isArray(contracts) || contracts.length > 4) throw new Error('Invalid demand check request');
-  const lookup = new Map(cache.report.rows.map(row => [row.contractAddress, row.demand]));
+  const cache = await getBonusMarketCache(settings);
+  const { market, observations, proofs } = await cache.ready;
+  if (!market) return [];
+  const lookup = new Map(market.rows.map(row => [row.contractAddress, row.demand]));
+  for (const [contract, row] of Object.entries(observations)) {
+    if (row.faction === market.faction && row.checkedAtMs >= market.fetchedAtMs) lookup.set(contract, row.demand);
+  }
   const [{ withRpcDeadline }, { diagnoseBonusDemand }] = await Promise.all([
     domainModule('rpc-fetch-limiter'), domainModule('bonus-demand'),
   ]);
-  return Promise.all([...new Set(contracts)].filter(contract => lookup.has(contract)).map(async contract => {
+  let changed = false;
+  const results = await Promise.all([...new Set(contracts)].filter(contract => lookup.has(contract)).map(async contract => {
     const context = lookup.get(contract);
     if (!context) return { contract, revision: null, diagnostic: {
       status: 'state-unavailable', detail: 'The market scan could not verify the latest rental state.', transactionsScanned: 0,
     } };
+    const saved = proofs[contract];
+    if (saved?.revision === context.revision) return saved;
     const diagnostic = await withRpcDeadline(AbortSignal.timeout(120_000), () => diagnoseBonusDemand(settings.rpcUrl, context));
-    return { contract, revision: context.revision, diagnostic };
+    const proof = { contract, revision: context.revision, diagnostic };
+    if (diagnostic.status === 'verified' || diagnostic.status === 'no-completed-period') {
+      proofs[contract] = proof;
+      changed = true;
+    }
+    return proof;
   }));
+  if (changed) await cache.save().catch(() => {});
+  return results;
 });
 
 ipcMain.handle('bonus:save', async (event, profile, configuration) => {

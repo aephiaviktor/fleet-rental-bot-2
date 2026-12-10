@@ -35,10 +35,13 @@ on-chain faction that meet Min rate/d (3,000 ATLAS by default) or have FCFS chec
 Checked fleets remain eligible for FCFS bidding at any rental rate that meets their bid cap and the reservation rules.
 The list sorts by minimum rental duration. Set a positive Max bid and enable FCFS directly on a listing.
 
+Market results are saved for 24 hours, including across restarts. Scan market refreshes the listings immediately.
+Checked fleets also use the latest result from their scheduled FCFS checks.
+
 The **Demand · last period** column automatically counts distinct wallets with
 successful bids during the full last completed reservation period. Select a count
 to see the exact window and transaction links.
-They report incomplete history and RPC failures separately from a verified zero.
+Verified results are reused until the rental state changes. Incomplete history and RPC failures are shown separately from a verified zero.
 FCFS is saved per Player Profile and uses the signing wallet. When Helius Sender is off for
 Bonus Strategy, FCFS submits through the configured RPC without a Sender tip.
 For fleets also in Fleet Reservations, FCFS checks that the fleet is enabled and safe.

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { nextBonusCheck } from '../src/bonus-schedule.js';
+import { BONUS_MARKET_CACHE_MS } from '../src/bonus-store.js';
 import { selectBonusEntries } from '../src/bonus-strategy.js';
 
 test('Electron shell keeps renderer sandboxed and runs both automated bid strategies in the main process', async () => {
@@ -41,12 +42,17 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
   const armed = (contractAddress: string) => ({ contractAddress, fcfs: true, maximumBidAtlas: 4000, market: true as const });
   let rules = [armed('one'), armed('two'), armed('later'), { ...armed('disabled'), fcfs: false }, armed('unsafe')];
   let saved = new Map([['later', { nextAtMs: now + day, handoverAtMs: null }], ['disabled', { nextAtMs: now, handoverAtMs: null }]]);
+  const cachedObservations: Record<string, { endsAtMs: number | null }> = {};
   const modules = {
     'bonus-store': {
       loadBonusSettings: async () => ({ minimumRateAtlasPerDay: 3000, rules }),
       loadBonusSchedule: async () => saved,
       saveBonusSchedule: async (_directory: string, _profile: string, _wallet: string, checks: typeof saved) => { saved = checks; },
+      bonusMarketCacheKey: () => 'scope',
+      loadBonusMarketCache: async () => ({ observations: cachedObservations }),
+      saveBonusMarketCache: async () => {},
     },
+    'bonus-demand': { bonusDemandContext: () => ({ revision: 'rental' }) },
     'watchlist-store': { loadWatchlist: async () => ({ entries: [{ ...armed('unsafe'), enabled: true, canSafelyOperate: false }] }) },
     'bonus-schedule': { nextBonusCheck },
     'rpc-fetch-limiter': { withRpcDeadline: (_signal: AbortSignal, operation: () => unknown) => operation() },
@@ -71,6 +77,7 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
     AbortSignal, Date: { now: () => now }, clearTimeout: () => { timerDelay = undefined; },
     setTimeout: (_callback: () => void, delay: number) => { timerDelay = delay; },
     bonusGeneration: 0, bonusTimer: null, bonusPolling: false, bonusSchedule: null, bonusStatus: { profile: '', rows: {} },
+    bonusStatusScope: null, bonusMarketCaches: new Map(),
     mainWindow: { isDestroyed: () => false, webContents: { send(_channel: string, value: typeof status) { status = value; } } },
     app: { getPath: () => '/data' }, watchlistPath: () => '/watchlist', historyDatabasePath: () => '/history',
     domainModule: async (name: keyof typeof modules) => modules[name],
@@ -102,6 +109,7 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
   await poll();
   assert.equal(saved.get('one')?.nextAtMs, now + day);
   assert.equal(saved.get('two')?.nextAtMs, now + day);
+  assert.equal(cachedObservations.one.endsAtMs, rentalEnd);
   now += day;
   await poll();
   assert.deepEqual(batches.at(-1), ['one', 'two', 'later']);
@@ -388,7 +396,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   const clickSort = (column: string) => head.onclick({
     target: { closest: () => ({ dataset: { bonusSort: column }, parentElement: headers.get(column)! }) },
   });
-  const demand = new Map([['incomplete', { diagnostic: { status: 'incomplete-history' } }],
+  const demand = new Map<string, { revision?: string; diagnostic: { status: string; wallets?: number } }>([['incomplete', { diagnostic: { status: 'incomplete-history' } }],
     ['zero', { diagnostic: { status: 'verified', wallets: 0 } }], ['three', { diagnostic: { status: 'verified', wallets: 3 } }],
     ['twelve', { diagnostic: { status: 'verified', wallets: 12 } }]]);
   const now = Date.now();
@@ -399,6 +407,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
       bidAtlas: contractAddress === 'incomplete' ? null : contractAddress === 'twelve' ? 12 : 3,
       position: contractAddress === 'zero' ? 'ours' : contractAddress === 'three' ? 'other' : 'empty',
     }));
+  const observations: Record<string, object> = {};
   const sources = [
     renderer.slice(renderer.indexOf('let bonusSort = '), renderer.indexOf('async function scanBonusMarket(')),
     renderer.slice(renderer.indexOf('function bonusDemandLabel('), renderer.indexOf('function showBonusDemand(')),
@@ -411,7 +420,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     input: () => new Element(), n: String, heldTime: String,
     document: { activeElement: null }, S: { settings: { playerProfile: 'p', rpcUrl: 'r' }, live: new Map() },
     bonusStrategy: { profile: 'p', configuration: { minimumRateAtlasPerDay: 3000, rules } },
-    bonusMarket: { profile: 'p', rpcUrl: 'r', report: { rows, faction: 'MUD', fetchedAtMs: 1 }, demand },
+    bonusMarket: { profile: 'p', rpcUrl: 'r', report: { rows, faction: 'MUD', fetchedAtMs: 1, observations }, demand },
     bonusMarketRequest: null, bonusDemandRequest: null, RulesDisplay: { utc: String },
     latestBonusStatus: { profile: 'p', rows: { three: { nextCheckAtMs: now + 60_000 } } },
     bonusError: '', bonusSaving: false, bonusDemandError: '',
@@ -451,10 +460,82 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   rules.find(rule => rule.contractAddress === 'three')!.fcfs = false;
   render();
   assert.ok(!fleetOrder().includes('three'));
+  const previous = rows.find(row => row.contractAddress === 'zero')!;
+  previous.endsAtMs = now - 1;
+  observations.zero = { ...previous, faction: 'MUD', checkedAtMs: now, endsAtMs: now + 86_400_000, position: 'other',
+    demand: { revision: 'new-period' } };
+  render();
+  assert.ok(fleetOrder().includes('zero'));
+  assert.equal(statusOf('zero')[0].textContent, 'Other bid is holding');
+  const demandForZero = () => body.children.find(row => row.children[0].textContent === 'zero')!.children.at(-1)!;
+  assert.equal(demandForZero().textContent, '—');
+  demand.set('zero', { revision: 'new-period', diagnostic: { status: 'verified', wallets: 0 } });
+  render();
+  assert.equal(demandForZero().children[0].textContent, '0 wallets');
   const scan = renderer.slice(renderer.indexOf('async function scanBonusMarket('), renderer.indexOf('function bonusDemandLabel('));
   assert.match(scan, /void checkBonusDemand\(\)/);
   assert.doesNotMatch(renderer, /bonus-check-demand/);
   const bidding = main.slice(main.indexOf('async function pollBonusStrategy('), main.indexOf('async function scheduleLcfsAttempts('));
   assert.match(bidding, /executeBonusBid/);
   assert.doesNotMatch(bidding, /diagnoseBonusDemand|verifyBonusDemand/);
+});
+
+test('Bonus Strategy reuses market and verified demand until their refresh conditions are met', async () => {
+  const main = await readFile('electron/main.cjs', 'utf8');
+  const source = main.slice(main.indexOf("ipcMain.handle('bonus:market'"), main.indexOf("ipcMain.handle('bonus:save'"));
+  const observed = { contractAddress: 'fleet', demand: { revision: 'first-period' } };
+  const data = {
+    market: { faction: 'MUD', rows: [observed], fetchedAtMs: 1_000_000 },
+    proofs: { fleet: { revision: 'first-period', diagnostic: { status: 'verified', wallets: 0 } } },
+    observations: {} as Record<string, object>,
+  };
+  let now = data.market.fetchedAtMs + BONUS_MARKET_CACHE_MS - 1;
+  let discoveries = 0;
+  let factions = 0;
+  let demandReads = 0;
+  let marketUnavailable = false;
+  const cache = { ready: Promise.resolve(data), pending: null, save: async () => {} };
+  const modules = {
+    'bonus-store': { BONUS_MARKET_CACHE_MS },
+    'bonus-strategy': {
+      resolveBonusFaction: async () => { factions++; return 'MUD'; },
+      discoverBonusMarket: async () => {
+        discoveries++;
+        if (marketUnavailable) throw new Error('RPC unavailable');
+        return [observed];
+      },
+    },
+    'bonus-demand': { diagnoseBonusDemand: async () => { demandReads++; return { status: 'verified', wallets: 1 }; } },
+    'rpc-fetch-limiter': { withRpcDeadline: (_signal: AbortSignal, action: () => unknown) => action() },
+  };
+  const handlers: Record<string, (...args: unknown[]) => Promise<any>> = {};
+  runInNewContext(source, {
+    ipcMain: { handle: (name: string, handler: typeof handlers[string]) => { handlers[name] = handler; } },
+    requireAephiaAccess: async () => {}, requireTrustedUpdaterRenderer() {},
+    Date: { now: () => now }, AbortSignal,
+    loadRuntimeSettings: async () => ({ playerProfile: 'p', rpcUrl: 'rpc', walletAddress: 'wallet' }),
+    getBonusMarketCache: async () => cache, domainModule: async (name: keyof typeof modules) => modules[name],
+  });
+  const market = handlers['bonus:market'];
+  const demand = handlers['bonus:demand'];
+  assert.equal((await market(null, false, true)).proofs.fleet.diagnostic.wallets, 0);
+  assert.equal((await market(null, false)).fetchedAtMs, data.market.fetchedAtMs);
+  assert.equal((await demand(null, 'p', ['fleet']))[0].diagnostic.wallets, 0);
+  assert.deepEqual([discoveries, factions, demandReads], [0, 0, 0]);
+
+  now++;
+  const [refreshed] = await Promise.all([market(null, false), market(null, false)]);
+  assert.equal(refreshed.fetchedAtMs, now);
+  assert.deepEqual([discoveries, factions, demandReads], [1, 1, 0]);
+  data.observations.fleet = { faction: 'MUD', checkedAtMs: now + 1, demand: { revision: 'next-period' } };
+  assert.equal((await demand(null, 'p', ['fleet']))[0].diagnostic.wallets, 1);
+  assert.equal((await demand(null, 'p', ['fleet']))[0].diagnostic.wallets, 1);
+  assert.equal(demandReads, 1);
+
+  marketUnavailable = true;
+  const fallback = await market(null, true);
+  assert.equal(discoveries, 2);
+  assert.ok(fallback.error);
+  assert.equal(fallback.fetchedAtMs, refreshed.fetchedAtMs);
+  assert.equal(fallback.rows[0].contractAddress, 'fleet');
 });

@@ -1,10 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { BonusCheck } from './bonus-schedule.js';
+import type { BonusDemandDiagnostic } from './bonus-demand.js';
+import type { BonusFaction, BonusMarketFleet } from './bonus-strategy.js';
 import { requireSolanaAddress } from './solana-address.js';
 
 export const DEFAULT_BONUS_MINIMUM_RATE = 3_000;
+export const BONUS_MARKET_CACHE_MS = 24 * 60 * 60_000;
+
+export interface BonusMarketCacheData {
+  market: { faction: BonusFaction; fetchedAtMs: number; rows: BonusMarketFleet[] } | null;
+  proofs: Record<string, { contract: string; revision: string; diagnostic: BonusDemandDiagnostic }>;
+  observations: Record<string, Omit<BonusMarketFleet, 'endsAtMs'> & {
+    faction: BonusFaction; checkedAtMs: number; endsAtMs: number | null;
+  }>;
+}
+
+export function bonusMarketCacheKey(profile: string, wallet: string, rpcUrl: string): string {
+  return createHash('sha256').update(JSON.stringify([profile, wallet, rpcUrl])).digest('hex');
+}
 
 export interface BonusRule {
   contractAddress: string;
@@ -64,6 +79,20 @@ async function writeJson(file: string, value: unknown): Promise<void> {
   } finally {
     await rm(temporary, { force: true });
   }
+}
+
+export async function loadBonusMarketCache(directory: string, key: string): Promise<BonusMarketCacheData> {
+  const saved = await readJson<BonusMarketCacheData>(path.join(directory, 'bonus-market-v1', `${key}.json`)).catch(() => undefined);
+  const market = saved?.market;
+  return {
+    market: market && Array.isArray(market.rows) && Number.isSafeInteger(market.fetchedAtMs) ? market : null,
+    proofs: saved?.proofs ?? {},
+    observations: saved?.observations ?? {},
+  };
+}
+
+export function saveBonusMarketCache(directory: string, key: string, cache: BonusMarketCacheData): Promise<void> {
+  return writeJson(path.join(directory, 'bonus-market-v1', `${key}.json`), cache);
 }
 
 function settingsPath(directory: string, profile: string): string {

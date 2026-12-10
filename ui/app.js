@@ -323,7 +323,16 @@ function compareBonusValues(a, b, direction) {
 function activeBonusListings(market, configuration, report) {
   const armed = new Set(configuration.rules.filter(rule => rule.fcfs).map(rule => rule.contractAddress));
   const now = Date.now();
-  return (market?.rows ?? []).map(listing => {
+  const listings = new Map((market?.rows ?? []).map(row => [row.contractAddress, row]));
+  for (const contract of armed) {
+    const saved = market?.observations?.[contract];
+    const live = report?.rows[contract];
+    const latest = live?.demand && (!saved || live.checkedAtMs >= saved.checkedAtMs) ? live : saved;
+    if (latest?.faction && latest.faction === market?.faction && latest.checkedAtMs >= market.fetchedAtMs) {
+      listings.set(contract, latest);
+    }
+  }
+  return [...listings.values()].map(listing => {
     const check = armed.has(listing.contractAddress) ? report?.rows[listing.contractAddress] : null;
     const live = check?.endsAtMs === listing.endsAtMs ? check : null;
     const latest = live?.checkedAtMs >= market.fetchedAtMs ? live : null;
@@ -352,10 +361,12 @@ function renderBonusStrategy(force = false) {
   const note = $('bonus-status');
   note.textContent = bonusError || (bonusSaving ? 'Saving…' : report?.message) || '';
   note.classList.toggle('error', Boolean(bonusError));
-  const scan = bonusMarket?.profile === profile && bonusMarket.rpcUrl === S.settings?.rpcUrl ? bonusMarket : null;
+  const scan = bonusMarket?.profile === profile && bonusMarket.rpcUrl === S.settings?.rpcUrl
+    && bonusMarket.walletAddress === S.settings?.hotWalletAddress ? bonusMarket : null;
   const market = scan?.report;
   const marketNote = $('bonus-market-status');
-  const scanning = bonusMarketRequest?.profile === profile && bonusMarketRequest.rpcUrl === S.settings?.rpcUrl;
+  const scanning = bonusMarketRequest?.profile === profile && bonusMarketRequest.rpcUrl === S.settings?.rpcUrl
+    && bonusMarketRequest.walletAddress === S.settings?.hotWalletAddress;
   $('bonus-scan').disabled = scanning;
   marketNote.textContent = scanning ? 'Scanning SRSLY market…' : '';
   if (!configuration) {
@@ -364,7 +375,8 @@ function renderBonusStrategy(force = false) {
   }
   const rules = new Map(configuration.rules.map(rule => [rule.contractAddress, rule]));
   const watched = new Map((S.document?.entries ?? []).map(entry => [entry.contractAddress, entry]));
-  const demandRun = bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === S.settings?.rpcUrl ? bonusDemandRequest : null;
+  const demandRun = bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === S.settings?.rpcUrl
+    && bonusDemandRequest.walletAddress === S.settings?.hotWalletAddress ? bonusDemandRequest : null;
   const rows = activeBonusListings(market, configuration, report).map(({ listing, check, outcome, position, quote, rate, ends }) => {
     const { contractAddress } = listing;
     const entry = watched.get(contractAddress);
@@ -382,8 +394,9 @@ function renderBonusStrategy(force = false) {
       : position === 'other' ? 'Other bid is holding' : 'Reservation available';
     const fcfsDetail = paused || !outcome?.detail || [positionLabel, 'Our bid is holding'].includes(outcome.detail)
       ? null : outcome.detail;
-    const pending = demandRun?.pending.has(contractAddress);
-    const proof = pending ? null : scan.demand.get(contractAddress)?.diagnostic;
+    const saved = scan.demand.get(contractAddress);
+    const proof = saved?.revision === listing.demand?.revision ? saved?.diagnostic : null;
+    const pending = !proof && demandRun?.pending.has(contractAddress);
     return {
       contractAddress, rule, position, outcome, fcfsDetail, nextCheckAtMs: paused ? null : check?.nextCheckAtMs,
       name: snapshot?.fleetName || listing?.fleetName || entry?.label || contractAddress,
@@ -392,9 +405,10 @@ function renderBonusStrategy(force = false) {
       wallets: proof?.status === 'verified' ? proof.wallets : null,
     };
   });
-  const completed = rows.filter(row => scan?.demand.has(row.contractAddress)).length;
+  const completed = rows.filter(row => row.proof).length;
   if (!scanning && market?.fetchedAtMs != null) {
-    marketNote.textContent = [market.error, `${rows.length} ${market.faction} fleets shown`].filter(Boolean).join(' · ');
+    marketNote.textContent = [market.error, `${rows.length} ${market.faction} fleets shown`,
+      `Market scanned ${RulesDisplay.utc(market.fetchedAtMs)}`].filter(Boolean).join(' · ');
   } else if (market?.error) marketNote.textContent = market.error;
   $('bonus-demand-status').textContent = bonusDemandError || (demandRun
     ? `Checking demand · ${demandRun.checked}/${demandRun.total}`
@@ -473,44 +487,61 @@ bonusHead.onclick = event => {
   renderBonusStrategy();
 };
 
-async function scanBonusMarket(refresh = false, restart = false) {
-  clearTimeout(bonusMarketTimer);
+async function scanBonusMarket(refresh = false) {
   if ($('bonus-panel').hidden) return;
-  const rpcUrl = S.settings?.rpcUrl;
-  const profile = S.settings?.playerProfile || '';
-  if (!restart && bonusMarketRequest?.profile === profile && bonusMarketRequest.rpcUrl === rpcUrl) return;
-  const request = { rpcUrl, profile };
+  const { rpcUrl, playerProfile: profile = '', hotWalletAddress: walletAddress } = S.settings ?? {};
+  const matches = scan => scan?.profile === profile && scan.rpcUrl === rpcUrl && scan.walletAddress === walletAddress;
+  if (matches(bonusMarketRequest)) return;
+  clearTimeout(bonusMarketTimer);
+  const schedule = () => {
+    bonusMarketTimer = setTimeout(() => void scanBonusMarket(), Math.max(1_000,
+      (bonusMarket?.report.nextScanAtMs ?? Date.now() + 5 * 60_000) - Date.now()));
+    void checkBonusDemand();
+  };
+  const cached = matches(bonusMarket) ? bonusMarket : null;
+  if (!refresh && cached?.report.nextScanAtMs > Date.now()) {
+    schedule();
+    return;
+  }
+  const request = { rpcUrl, profile, walletAddress };
   const current = () => bonusMarketRequest === request && S.settings?.rpcUrl === rpcUrl
-    && (S.settings?.playerProfile || '') === profile;
+    && (S.settings?.playerProfile || '') === profile && S.settings?.hotWalletAddress === walletAddress;
+  const display = report => {
+    const previous = matches(bonusMarket) ? bonusMarket : null;
+    const demand = new Map(previous?.demand);
+    if (!report.error && report.fetchedAtMs !== previous?.report.fetchedAtMs) {
+      for (const [contract, proof] of demand) {
+        if (!['verified', 'no-completed-period'].includes(proof.diagnostic.status)) demand.delete(contract);
+      }
+    }
+    for (const [contract, proof] of Object.entries(report.proofs ?? {})) demand.set(contract, proof);
+    bonusMarket = { ...request, report, demand };
+  };
   bonusMarketRequest = request;
   renderBonusStrategy();
   try {
+    if (!cached && !refresh) {
+      const saved = await window.fleetRentalBot.loadBonusMarket(false, true);
+      if (!current()) return;
+      if (saved?.fetchedAtMs != null) {
+        display(saved);
+        if (saved.nextScanAtMs > Date.now()) return;
+        renderBonusStrategy();
+      }
+    }
     const report = await window.fleetRentalBot.loadBonusMarket(refresh);
     if (!current()) return;
-    const previous = bonusMarket?.profile === profile && bonusMarket.rpcUrl === rpcUrl ? bonusMarket.demand : null;
-    const demand = new Map();
-    for (const row of report.rows) {
-      const proof = previous?.get(row.contractAddress);
-      const keep = !refresh || proof?.diagnostic.status === 'verified' || proof?.diagnostic.status === 'no-completed-period';
-      if (keep && proof?.revision === row.demand.revision) demand.set(row.contractAddress, proof);
-    }
-    bonusMarket = { rpcUrl, profile, report, demand };
+    display(report);
   } catch {
     if (current()) {
-      const cached = bonusMarket?.profile === profile && bonusMarket.rpcUrl === rpcUrl ? bonusMarket : null;
-      bonusMarket = {
-        rpcUrl, profile, demand: cached?.demand ?? new Map(),
-        report: { rows: [], ...cached?.report, error: 'Market scan interrupted. Use Scan market to retry.' },
-      };
+      display({ rows: [], ...(matches(bonusMarket) ? bonusMarket.report : null),
+        nextScanAtMs: Date.now() + 5 * 60_000, error: 'Market scan interrupted. Use Scan market to retry.' });
     }
   } finally {
     if (bonusMarketRequest === request) {
       bonusMarketRequest = null;
       renderBonusStrategy();
-      if (!$('bonus-panel').hidden) {
-        bonusMarketTimer = setTimeout(() => void scanBonusMarket(), 60_000);
-        void checkBonusDemand();
-      }
+      if (!$('bonus-panel').hidden) schedule();
     }
   }
 }
@@ -562,19 +593,25 @@ function showBonusDemand(fleetName, result) {
 
 async function checkBonusDemand() {
   const scan = bonusMarket;
-  if (!scan || scan.report.error || bonusStrategy?.profile !== scan.profile
+  if (!scan || $('bonus-panel').hidden || scan.report.error || bonusStrategy?.profile !== scan.profile
     || scan.rpcUrl !== S.settings?.rpcUrl || scan.profile !== S.settings?.playerProfile
-    || (bonusDemandRequest?.profile === scan.profile && bonusDemandRequest.rpcUrl === scan.rpcUrl)) return;
-  const { profile, rpcUrl } = scan;
-  const report = latestBonusStatus?.profile === profile ? latestBonusStatus : null;
-  const revisions = new Map(activeBonusListings(scan.report, bonusStrategy.configuration, report)
-    .filter(({ listing }) => !scan.demand.has(listing.contractAddress))
+    || scan.walletAddress !== S.settings?.hotWalletAddress) return;
+  const { profile, rpcUrl, walletAddress } = scan;
+  if (bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === rpcUrl && bonusDemandRequest.walletAddress === walletAddress) {
+    bonusDemandRequest.recheck = true;
+    return;
+  }
+  const active = () => activeBonusListings(bonusMarket.report, bonusStrategy.configuration,
+    latestBonusStatus?.profile === profile ? latestBonusStatus : null);
+  const revisions = new Map(active().filter(({ listing }) => listing.demand
+    && scan.demand.get(listing.contractAddress)?.revision !== listing.demand.revision)
     .map(({ listing }) => [listing.contractAddress, listing.demand.revision]));
   const pending = new Set(revisions.keys());
   const ids = [...pending];
   if (!ids.length) return;
-  const request = { profile, rpcUrl, pending, checked: 0, total: ids.length };
-  const current = () => bonusDemandRequest === request && rpcUrl === S.settings?.rpcUrl && profile === S.settings?.playerProfile;
+  const request = { profile, rpcUrl, walletAddress, pending, checked: 0, total: ids.length, recheck: false };
+  const current = () => bonusDemandRequest === request && rpcUrl === S.settings?.rpcUrl
+    && profile === S.settings?.playerProfile && walletAddress === S.settings?.hotWalletAddress;
   bonusDemandRequest = request;
   bonusDemandError = '';
   renderBonusStrategy();
@@ -584,7 +621,7 @@ async function checkBonusDemand() {
       const batch = ids.slice(i, i + batchSize);
       const proofs = await window.fleetRentalBot.checkBonusDemand(profile, batch);
       if (!current()) return;
-      const latest = new Map(bonusMarket.report.rows.map(row => [row.contractAddress, row.demand.revision]));
+      const latest = new Map(active().map(({ listing }) => [listing.contractAddress, listing.demand?.revision]));
       for (const proof of proofs) {
         if (latest.get(proof.contract) === proof.revision && revisions.get(proof.contract) === proof.revision) {
           bonusMarket.demand.set(proof.contract, proof);
@@ -600,6 +637,7 @@ async function checkBonusDemand() {
     if (bonusDemandRequest === request) {
       bonusDemandRequest = null;
       renderBonusStrategy();
+      if (request.recheck) void checkBonusDemand();
     }
   }
 }
@@ -613,8 +651,8 @@ async function showBonusStrategy() {
     const result = await window.fleetRentalBot.loadBonusStrategy();
     if (bonusLoading !== load || (S.settings?.playerProfile || '') !== result.profile) return;
     bonusStrategy = { profile: result.profile, configuration: result.configuration };
+    latestBonusStatus = result.status;
     void scanBonusMarket();
-    if (result.status && latestBonusStatus?.profile !== result.profile) latestBonusStatus = result.status;
   } catch (error) {
     if (bonusLoading === load) bonusError = error.message;
   } finally {
@@ -624,7 +662,7 @@ async function showBonusStrategy() {
 
 async function saveBonusConfiguration(configuration) {
   if (!bonusStrategy || bonusSaving) return;
-  const { profile, configuration: previous } = bonusStrategy;
+  const { profile } = bonusStrategy;
   bonusSaving = true;
   bonusError = '';
   renderBonusStrategy(true);
@@ -632,7 +670,7 @@ async function saveBonusConfiguration(configuration) {
     const saved = await window.fleetRentalBot.saveBonusStrategy(profile, configuration);
     if (S.settings?.playerProfile === profile) {
       bonusStrategy = { profile, configuration: saved };
-      if (previous.minimumRateAtlasPerDay !== saved.minimumRateAtlasPerDay) void scanBonusMarket(false, true);
+      void checkBonusDemand();
     }
   } catch (error) {
     bonusError = error.message;
@@ -663,4 +701,5 @@ $('bonus-panel').addEventListener('focusout', () => setTimeout(() => renderBonus
 window.fleetRentalBot.onBonusStatus(status => {
   latestBonusStatus = status;
   renderBonusStrategy();
+  void checkBonusDemand();
 });

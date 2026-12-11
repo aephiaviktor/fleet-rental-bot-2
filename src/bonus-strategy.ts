@@ -1,14 +1,14 @@
 import {
-  address, createSolanaRpc, fetchEncodedAccounts, getSignatureFromTransaction, getTransactionDecoder, signature,
+  address, createSolanaRpc, fetchEncodedAccounts, getSignatureFromTransaction, getTransactionDecoder,
   type Address, type Base64EncodedWireTransaction, type Instruction,
 } from '@solana/kit';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { bonusDemandContext, type BonusDemandContext } from './bonus-demand.js';
-import { clearPendingBonusBid, readPendingBonusBid, savePendingBonusBid, type BonusRule } from './bonus-store.js';
+import { clearPendingBonusBid, readPendingBonusBid, savePendingBonusBid, isPendingBonusBid, type BonusRule } from './bonus-store.js';
 import { loadAtlasBalance, recordPendingFunding, requiredAtlasFunding, withFundingLock } from './funding.js';
-import { prepareSenderTransaction, submitPreparedTransaction } from './lcfs.js';
+import { lcfsSchedule, prepareSenderTransaction, submitPreparedTransaction } from './lcfs.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetWatchEntry } from './model.js';
 import type { AtlasReservationPlan } from './reservation-plan.js';
 import { loadRawContractSnapshot, mapContractSnapshot } from './protocol-snapshot.js';
@@ -24,7 +24,8 @@ const NO_RENTAL = '11111111111111111111111111111111';
 const { fetchAllMaybeContractState, fetchAllMaybeRentalState, getFleetDecoder, RentalStatus } = createRequire(import.meta.url)(
   '@sly-rentals/core/codama',
 ) as typeof import('@sly-rentals/core/codama');
-type BonusEntry = Pick<FleetWatchEntry, 'contractAddress' | 'enabled' | 'canSafelyOperate'>;
+type BonusEntry = Pick<FleetWatchEntry, 'contractAddress' | 'enabled' | 'canSafelyOperate'>
+  & Partial<Pick<FleetWatchEntry, 'lcfs' | 'requestedDurationSeconds' | 'maximumRentalRateAtlasPerDay' | 'maximumReservationBidAtlas'>>;
 
 export function selectBonusEntries(rules: readonly BonusRule[], watchlist: readonly BonusEntry[]) {
   const watched = new Map(watchlist.map(entry => [entry.contractAddress, entry]));
@@ -41,7 +42,7 @@ type ReadyPlan = Extract<AtlasReservationPlan, { kind: 'ready' }> & { requiredAt
 type BonusPlan = ReadyPlan | { kind: 'blocked'; detail: string };
 
 export function planBonusReservation(
-  entry: BonusEntry, rule: BonusRule, snapshot: FleetContractSnapshot, ours: boolean, nowMs: number,
+  entry: BonusEntry, rule: BonusRule, snapshot: FleetContractSnapshot, ours: boolean, nowMs: number, lcfsLeadTimeSeconds = 5,
 ): BonusPlan {
   const blocked = (detail: string): BonusPlan => ({ kind: 'blocked', detail });
   if (!entry.enabled || !rule.fcfs) return blocked('FCFS paused');
@@ -51,23 +52,31 @@ export function planBonusReservation(
   if (endMs == null || endMs <= nowMs) return blocked('Waiting for the next rental cycle');
   if (ours) return blocked('Our bid is holding');
   const overbid = snapshot.reservationDefender !== null;
-  const sendDeadlineMs = overbid ? endMs - BONUS_OVERBID_MIN_REMAINING_MS : endMs - 1;
+  const bonusDeadlineMs = overbid ? endMs - BONUS_OVERBID_MIN_REMAINING_MS : endMs - 1;
+  const sendDeadlineMs = entry.lcfs ? Math.min(bonusDeadlineMs, lcfsSchedule(endMs, lcfsLeadTimeSeconds).prepareAtMs - 1) : bonusDeadlineMs;
+  if (entry.lcfs && nowMs > sendDeadlineMs && nowMs <= bonusDeadlineMs) return blocked('Fleet Reservations is handling the closing window');
   if (nowMs > sendDeadlineMs) return blocked('Overbidding closed · under 24h left');
-  const durationSeconds = snapshot.minimumDurationSeconds;
-  if (!Number.isSafeInteger(durationSeconds) || durationSeconds <= 0 || durationSeconds > snapshot.maximumDurationSeconds) return blocked('Minimum rental duration unavailable');
+  const durationSeconds = entry.lcfs ? entry.requestedDurationSeconds : snapshot.minimumDurationSeconds;
+  if (durationSeconds == null || !Number.isSafeInteger(durationSeconds) || durationSeconds <= 0
+    || durationSeconds < snapshot.minimumDurationSeconds || durationSeconds > snapshot.maximumDurationSeconds) {
+    return blocked(entry.lcfs ? 'Fleet Reservations duration is outside Allowed Days' : 'Minimum rental duration unavailable');
+  }
   const rate = snapshot.rentalRateAtlasPerDay;
   const minimum = snapshot.currentMinimumBidAtlas ?? snapshot.minimumTakeoverBidAtlas;
   if (!Number.isFinite(rate) || rate <= 0 || minimum == null || !Number.isFinite(minimum) || minimum < 0) return blocked('Live bid quote unavailable');
+  const maximumRentalRateAtlasPerDay = entry.lcfs ? entry.maximumRentalRateAtlasPerDay : rule.maximumBidAtlas;
+  if (maximumRentalRateAtlasPerDay == null || (entry.lcfs && rate > maximumRentalRateAtlasPerDay)) return blocked('Rental rate exceeds Fleet Reservations Max rate/d');
+  const maximumBidAtlas = entry.lcfs ? Math.min(rule.maximumBidAtlas, entry.maximumReservationBidAtlas ?? 0) : rule.maximumBidAtlas;
   const bidAtlas = Math.max(rate, minimum);
-  if (bidAtlas > rule.maximumBidAtlas) return blocked('Required premium exceeds Max bid');
+  if (bidAtlas > maximumBidAtlas) return blocked('Required premium exceeds Max bid');
   return {
     kind: 'ready',
     action: 'reserve',
     contractAddress: entry.contractAddress,
     bidAtlas,
     requestedDurationSeconds: durationSeconds,
-    maximumBidAtlas: rule.maximumBidAtlas,
-    maximumRentalRateAtlasPerDay: rule.maximumBidAtlas,
+    maximumBidAtlas,
+    maximumRentalRateAtlasPerDay,
     activeRentalEndsAtMs: endMs,
     expiresAtMs: endMs,
     requiredAtlas: requiredAtlasFunding(rate, durationSeconds, bidAtlas),
@@ -246,22 +255,19 @@ export async function executeBonusBid(
 
   const pending = await readPendingBonusBid(dataDirectory, walletAddress, contract);
   if (pending) {
-    const result = await rpc.getSignatureStatuses([signature(pending.signature)], { searchTransactionHistory: true }).send();
-    const observed = result.value[0];
-    if (observed?.confirmationStatus !== 'finalized'
-      && (observed || await rpc.getBlockHeight({ commitment: 'finalized' }).send() <= BigInt(pending.lastValidBlockHeight))) {
+    if (await isPendingBonusBid(rpc, pending)) {
       return { status: 'pending', detail: 'Waiting for FCFS bid confirmation' };
     }
     await clearPendingBonusBid(dataDirectory, walletAddress, contract);
   }
 
-  const initial = planBonusReservation(entry, rule, fleet.snapshot, ourBonusDefender(fleet.raw, settings), chainNow(fleet));
+  const initial = planBonusReservation(entry, rule, fleet.snapshot, ourBonusDefender(fleet.raw, settings), chainNow(fleet), settings.lcfsLeadTimeSeconds);
   if (initial.kind === 'blocked') return waiting(initial.detail);
   // The contest floor can rise while a transaction is signed and sent.
   const projected = initial.overbid
     ? Number(rentalSdk().computeMinimumBidFromSnapshot(fleet.raw, { nowSeconds: chainNow(fleet) / 1_000 + 5 }).atlas) / Number(fleet.raw.config.data.stardustToAtlas)
     : initial.bidAtlas;
-  const bidAtlas = Number.isFinite(projected) && projected <= rule.maximumBidAtlas ? Math.max(initial.bidAtlas, projected) : initial.bidAtlas;
+  const bidAtlas = Number.isFinite(projected) && projected <= initial.maximumBidAtlas ? Math.max(initial.bidAtlas, projected) : initial.bidAtlas;
   const plan = { ...initial, bidAtlas };
   const built = await buildUnsignedAtlasReservation({ plan, walletAddress, challengerProfile: playerProfile, rpcUrl, snapshot: fleet.raw });
   if (!Array.isArray(built)) throw new Error('SDK did not return reservation instructions');
@@ -277,7 +283,7 @@ export async function executeBonusBid(
   if (metadata.get(fleetAddress)?.faction !== FACTION_IDS[settings.faction]) {
     return warning('Fleet faction could not be verified for this profile');
   }
-  const latest = planBonusReservation(entry, rule, fresh.snapshot, ourBonusDefender(fresh.raw, settings), chainNow(fresh));
+  const latest = planBonusReservation(entry, rule, fresh.snapshot, ourBonusDefender(fresh.raw, settings), chainNow(fresh), settings.lcfsLeadTimeSeconds);
   if (latest.kind === 'blocked') return waiting(latest.detail);
   if (fresh.snapshot.activeRentalIdentity !== fleet.snapshot.activeRentalIdentity
     || fresh.snapshot.reservationIdentity !== fleet.snapshot.reservationIdentity
@@ -300,7 +306,7 @@ export async function executeBonusBid(
 
     const tx = getTransactionDecoder().decode(Buffer.from(prepared.wire, 'base64'));
     const bidSignature = getSignatureFromTransaction(tx);
-    recordBidIntent(historyFile, playerProfile, { signature: bidSignature, contract, borrower: walletAddress, currency: 'Atlas', amount: bidAtlas });
+    recordBidIntent(historyFile, playerProfile, { signature: bidSignature, contract, borrower: walletAddress, currency: 'Atlas', amount: bidAtlas, source: 'bonus' });
     await savePendingBonusBid(dataDirectory, walletAddress, contract, {
       signature: bidSignature, lastValidBlockHeight: prepared.lastValidBlockHeight.toString(),
     });

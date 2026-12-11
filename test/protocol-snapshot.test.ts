@@ -77,7 +77,7 @@ test('finds new zero bids, takeovers, and removals in one queued rental account 
     return { owner: NEXT_GEN_SRSLY_PROGRAM_ID, data: [Buffer.from(bytes).toString('base64'), 'base64'], executable: false, lamports: 1 };
   }
   const accounts = [account(contracts[0]), account(contracts[1], 12), null, account(contracts[3])];
-  const queued = `${borrower}:10:0:0:1000`;
+  const queued = `${borrower}:10:0:0:1000:${borrower}:0:0`;
   const rows = [null, queued, queued, queued].map((reservationIdentity, i) => ({
     entry: { id: `${i}`, contractAddress: contracts[i] },
     snapshot: { reservationIdentity, reservationDefender: reservationIdentity ? borrower : null },

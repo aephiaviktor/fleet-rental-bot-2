@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createSolanaRpc, signature } from '@solana/kit';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { BonusCheck } from './bonus-schedule.js';
@@ -37,6 +38,12 @@ export interface BonusStrategySettings {
 export interface PendingBonusBid {
   signature: string;
   lastValidBlockHeight: string;
+}
+
+export async function isPendingBonusBid(rpc: ReturnType<typeof createSolanaRpc>, pending: PendingBonusBid): Promise<boolean> {
+  const { value: [observed] } = await rpc.getSignatureStatuses([signature(pending.signature)], { searchTransactionHistory: true }).send();
+  return observed?.confirmationStatus !== 'finalized'
+    && Boolean(observed || await rpc.getBlockHeight({ commitment: 'finalized' }).send() <= BigInt(pending.lastValidBlockHeight));
 }
 
 function validAtlas(value: unknown): value is number {

@@ -12,7 +12,7 @@ const { fetchAllMaybeRentalState, getConfigStateDecoder, getContractStateDecoder
   createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
 
 function queuedIdentity(queued: NonNullable<ContractSnapshot['queuedRental']>['data']): string {
-  return `${queued.borrower}:${queued.createdAt}:${queued.bidAtlas}:${queued.bidPoints}:${queued.escrow}`;
+  return `${queued.borrower}:${queued.createdAt}:${queued.bidAtlas}:${queued.bidPoints}:${queued.escrow}:${queued.borrowerProfile}:${queued.startTime}:${queued.endTime}`;
 }
 
 function decimalAmount(value: bigint, factor: bigint): number {

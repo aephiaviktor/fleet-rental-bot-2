@@ -65,6 +65,27 @@ test('an open slot uses the minimum contract duration and one day of rent as pre
   assert.equal(higherFloor.kind === 'ready' && higherFloor.bidAtlas, 3_100);
 });
 
+test('LCFS fleets use the configured duration for early bids and honor both strategies’ limits', () => {
+  const overlap = { ...entry, lcfs: true, requestedDurationSeconds: 3 * 86_400,
+    maximumRentalRateAtlasPerDay: 3_000, maximumReservationBidAtlas: 3_100 };
+  const nowMs = endsAt - 60_000;
+  const plan = planBonusReservation(overlap, rule, snapshot, false, nowMs);
+  assert.equal(plan.kind, 'ready');
+  if (plan.kind !== 'ready') return;
+  assert.equal(plan.requestedDurationSeconds, 3 * 86_400);
+  assert.equal(plan.requiredAtlas, 12_000);
+  assert.equal(plan.maximumBidAtlas, 3_100);
+  assert.equal(plan.sendDeadlineMs, endsAt - 30_001);
+  for (const blocked of [
+    planBonusReservation(overlap, rule, { ...snapshot, currentMinimumBidAtlas: 3_101 }, false, nowMs),
+    planBonusReservation(overlap, { ...rule, maximumBidAtlas: 2_999 }, snapshot, false, nowMs),
+    planBonusReservation({ ...overlap, maximumRentalRateAtlasPerDay: 2_999 }, rule, snapshot, false, nowMs),
+    planBonusReservation({ ...overlap, requestedDurationSeconds: 25 * 86_400 }, rule, snapshot, false, nowMs),
+    planBonusReservation(overlap, rule, snapshot, false, endsAt - 30_000),
+    planBonusReservation(overlap, rule, snapshot, true, nowMs),
+  ]) assert.equal(blocked.kind, 'blocked');
+});
+
 test('successive challengers in a single rental cycle can be overbid through the exact 24-hour and Max bid boundaries', () => {
   const cutoff = endsAt - BONUS_OVERBID_MIN_REMAINING_MS;
   const rivals = [

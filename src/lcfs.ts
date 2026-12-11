@@ -65,13 +65,14 @@ export type LcfsAttemptResult =
 type ReadyAtlasReservationPlan = Extract<AtlasReservationPlan, { kind: 'ready' }>;
 export type LcfsReservationPlan =
   | Extract<AtlasReservationPlan, { kind: 'blocked' }>
-  | (ReadyAtlasReservationPlan & { watchOnly?: boolean });
+  | (ReadyAtlasReservationPlan & { watchOnly?: boolean; replacesBonusReservation?: string });
 
 interface PreparedLcfsCandidate {
   fingerprint: string;
   wireTransaction: string;
   bidAtlas: number;
   defender: string | null;
+  replacesBonusReservation?: string;
 }
 
 type PairLane = 'closing-defender' | 'closing-opponent';
@@ -87,6 +88,11 @@ export interface WarmTransactionInput {
 }
 
 export interface LcfsDependencies {
+  bonusMaximumBidAtlas?: number;
+  verifyShortBonusReservation?: (raw: ContractSnapshot, mapped: FleetContractSnapshot) => Promise<boolean>;
+  canReplaceBonusReservation?: () => Promise<boolean>;
+  hasPendingBonusBid?: () => Promise<boolean>;
+  simulateBonusReplacement?: (wireTransaction: string) => Promise<boolean>;
   hasRecentOpponentBid?: typeof hasRecentOpponentBid;
   findRecentWarmUpRenter?: typeof findRecentWarmUpRenter;
   loadBalance?: typeof loadAtlasBalance;
@@ -153,25 +159,29 @@ export function planLcfsReservation(
   snapshot: FleetContractSnapshot,
   position: WalletPosition,
   nowMs = Date.now(),
+  bonusReplacement?: { identity: string; maximumBidAtlas: number },
 ): LcfsReservationPlan {
   const base = planAtlasReservation(entry, snapshot, position, nowMs);
   if (base.kind === 'blocked' || snapshot.reservationBidAtlas == null) return base;
 
-  // Keep the ordinary reactive path armed while we hold the reservation.
-  if (position.status === 'defending') {
+  const replacement = position.status === 'defending' && bonusReplacement?.identity === snapshot.reservationIdentity
+    ? bonusReplacement : undefined;
+  if (position.status === 'defending' && !replacement) {
     return { ...base, watchOnly: true };
   }
 
   const currentBid = snapshot.reservationBidAtlas;
   const bidAtlas = roundedUpToWholeAtlas(Math.max(base.bidAtlas, snapshot.projectedExpiryTakeoverBidAtlas ?? 0, roundedAtlas(currentBid * 1.1)));
-  if (bidAtlas > entry.maximumReservationBidAtlas) {
+  const maximumBidAtlas = Math.min(entry.maximumReservationBidAtlas, replacement?.maximumBidAtlas ?? Infinity);
+  if (bidAtlas > maximumBidAtlas) {
+    if (replacement) return { ...base, watchOnly: true };
     return {
       kind: 'blocked',
       reason: 'bid-limit',
       detail: `Rounded 110% ATLAS bid ${bidAtlas} exceeds maximum ${entry.maximumReservationBidAtlas}`,
     };
   }
-  return { ...base, bidAtlas };
+  return replacement ? { ...base, bidAtlas, maximumBidAtlas, replacesBonusReservation: replacement.identity } : { ...base, bidAtlas };
 }
 
 export function evaluateLcfsEligibility(
@@ -188,7 +198,7 @@ export function evaluateLcfsEligibility(
   return { kind: 'ready', executeAtMs: schedule.sendAtMs, plan, ...schedule };
 }
 
-function candidateFingerprint(snapshot: FleetContractSnapshot, plan: Extract<AtlasReservationPlan, { kind: 'ready' }>): string {
+function candidateFingerprint(snapshot: FleetContractSnapshot, plan: Extract<LcfsReservationPlan, { kind: 'ready' }>): string {
   return JSON.stringify([
     snapshot.activeRentalEndsAtMs,
     snapshot.reservationsAllowed,
@@ -199,6 +209,7 @@ function candidateFingerprint(snapshot: FleetContractSnapshot, plan: Extract<Atl
     plan.action,
     plan.bidAtlas,
     plan.requestedDurationSeconds,
+    plan.replacesBonusReservation,
   ]);
 }
 
@@ -213,13 +224,14 @@ async function inspectFreshState(
   nowMs: number,
   fetchBundle: NonNullable<LcfsDependencies['fetchBundle']>,
   resolveOwnedWallets: NonNullable<LcfsDependencies['resolveOwnedWallets']>,
+  planReservation: (raw: ContractSnapshot, mapped: FleetContractSnapshot, position: WalletPosition, nowMs: number) => Promise<LcfsReservationPlan>,
 ): Promise<ReadyInspection | Extract<LcfsAttemptResult, { kind: 'blocked' }>> {
   const { raw, mapped } = await fetchBundle(entry.contractAddress, settings.rpcUrl);
   if (mapped.activeRentalEndsAtMs !== expectedActiveRentalEndsAtMs) {
     return { kind: 'blocked', reason: 'Active rental changed after this LCFS attempt was scheduled' };
   }
   const observedNowMs = Number.isFinite(raw.nowSeconds) ? Math.max(nowMs, raw.nowSeconds * 1_000) : nowMs;
-  const plan = planLcfsReservation(entry, mapped, deriveWalletPosition(mapped, await resolveOwnedWallets(settings, settings.rpcUrl)), observedNowMs);
+  const plan = await planReservation(raw, mapped, deriveWalletPosition(mapped, await resolveOwnedWallets(settings, settings.rpcUrl)), observedNowMs);
   if (plan.kind === 'blocked') return { kind: 'blocked', reason: plan.detail };
   return { raw, mapped, plan };
 }
@@ -241,31 +253,8 @@ async function buildCandidate(
   const wireTransaction = await (dependencies.prepareTransaction ?? prepareLcfsTransaction)(
     built as Instruction[], settings, hotWalletSecret,
   );
-  return { fingerprint: candidateFingerprint(inspected.mapped, inspected.plan), wireTransaction, bidAtlas: inspected.plan.bidAtlas, defender: inspected.mapped.reservationDefender };
-}
-
-type CandidateRefreshResult =
-  | { kind: 'candidate'; candidate: PreparedLcfsCandidate | null }
-  | Extract<LcfsAttemptResult, { kind: 'blocked' }>;
-
-async function prepareOrRefreshCandidate(
-  previous: PreparedLcfsCandidate | null,
-  entry: FleetWatchEntry,
-  settings: AppSettings,
-  hotWalletSecret: string,
-  expectedActiveRentalEndsAtMs: number,
-  dependencies: LcfsDependencies,
-  nowMs: number,
-  warmPreparation: (inspection: ReadyInspection) => Promise<boolean>,
-): Promise<CandidateRefreshResult> {
-  const fetchBundle = dependencies.fetchBundle ?? loadBundle;
-  const resolveOwnedWallets = dependencies.resolveOwnedWallets ?? resolveWalletOwnership;
-  const inspected = await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, nowMs, fetchBundle, resolveOwnedWallets);
-  if ('kind' in inspected) return inspected;
-  if (await warmPreparation(inspected) || inspected.plan.watchOnly) return { kind: 'candidate', candidate: null };
-  const fingerprint = candidateFingerprint(inspected.mapped, inspected.plan);
-  if (previous?.fingerprint === fingerprint) return { kind: 'candidate', candidate: previous };
-  return { kind: 'candidate', candidate: await buildCandidate(inspected, settings, hotWalletSecret, dependencies) };
+  return { fingerprint: candidateFingerprint(inspected.mapped, inspected.plan), wireTransaction, bidAtlas: inspected.plan.bidAtlas,
+    defender: inspected.mapped.reservationDefender, replacesBonusReservation: inspected.plan.replacesBonusReservation };
 }
 
 async function readSolanaUnixTime(rpcUrl: string): Promise<number> {
@@ -316,13 +305,14 @@ export async function executeLcfsAttempt(
   if (!settings.playerProfile) return { kind: 'blocked', reason: 'Player Profile is required' };
   if (expectedActiveRentalEndsAtMs === undefined) return { kind: 'blocked', reason: 'Expected active rental end is required' };
 
+  const rentalEndsAtMs = expectedActiveRentalEndsAtMs;
   const now = dependencies.now ?? (nowMs === undefined ? Date.now : () => nowMs);
   const waitUntil = dependencies.waitUntil ?? (async (targetMs: number) => {
     const delayMs = targetMs - Date.now();
     if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   });
-  const schedule = lcfsSchedule(expectedActiveRentalEndsAtMs, settings.lcfsLeadTimeSeconds);
-  const yajqReferenceAtMs = expectedActiveRentalEndsAtMs - PAIR_REFERENCE_LEAD_MS;
+  const schedule = lcfsSchedule(rentalEndsAtMs, settings.lcfsLeadTimeSeconds);
+  const yajqReferenceAtMs = rentalEndsAtMs - PAIR_REFERENCE_LEAD_MS;
   let yajqReferenceBid: number | null | undefined;
   const validateAccess = dependencies.validateAccess ?? (async () => undefined);
   let generation: string | undefined;
@@ -364,6 +354,23 @@ export async function executeLcfsAttempt(
     await dependencies.onTiming?.({ phase, localMs, offsetMs: clockOffsetMs, targetMs });
   };
   const chainNow = () => now() + clockOffsetMs;
+  const bonusMaximum = dependencies.bonusMaximumBidAtlas;
+  const bonusProofs = new Map<string, Promise<boolean>>();
+  let replacementSubmitted = false;
+  const planReservation = async (raw: ContractSnapshot, mapped: FleetContractSnapshot, position: WalletPosition, atMs: number) => {
+    const identity = mapped.reservationIdentity;
+    if (!replacementSubmitted && position.status === 'defending' && identity && bonusMaximum != null
+      && dependencies.verifyShortBonusReservation) {
+      let verified = bonusProofs.get(identity);
+      if (!verified) {
+        verified = dependencies.verifyShortBonusReservation(raw, mapped).catch(() => false);
+        bonusProofs.set(identity, verified);
+      }
+      if (await verified) return planLcfsReservation(entry, mapped, position, atMs, { identity, maximumBidAtlas: bonusMaximum });
+    }
+    return planLcfsReservation(entry, mapped, position, atMs);
+  };
+  const inspect = () => inspectFreshState(entry, settings, rentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets, planReservation);
   const waitForPhase = async (phase: string, targetMs: number) => {
     await alignClock(phase, targetMs);
     const localTargetMs = targetMs - clockOffsetMs;
@@ -381,7 +388,10 @@ export async function executeLcfsAttempt(
   };
   const attemptDeps: LcfsDependencies = {
     ...dependencies, fetchBundle,
-    build: dependencies.build ?? (async input => (await (reservationBuilder ?? buildUnsignedAtlasReservation))(input)),
+    build: dependencies.build ?? (async input => {
+      if ('replacesBonusReservation' in input.plan && input.plan.replacesBonusReservation) return buildUnsignedAtlasReservation(input);
+      return (await (reservationBuilder ?? buildUnsignedAtlasReservation))(input);
+    }),
     prepareTransaction: dependencies.prepareTransaction ?? (async instructions => (await (await warmTransactionPreparer())(instructions)).wire),
   };
   let closingOpponent: string | null = null;
@@ -408,8 +418,9 @@ export async function executeLcfsAttempt(
     return closingOpponentLookup;
   };
   const warmPreparation = async (inspection: ReadyInspection) => {
-    const opponent = closingOpponent ? Promise.resolve(closingOpponent) : findClosingOpponent(inspection);
-    if (!dependencies.build && !dependencies.fetchBundle) {
+    const opponent = inspection.plan.replacesBonusReservation ? Promise.resolve(null)
+      : closingOpponent ? Promise.resolve(closingOpponent) : findClosingOpponent(inspection);
+    if (!dependencies.build && !dependencies.fetchBundle && !inspection.plan.replacesBonusReservation) {
       reservationBuilder ??= prepareAtlasReservationBuilder({
         plan: inspection.plan, snapshot: inspection.raw, walletAddress: settings.walletAddress,
         challengerProfile: settings.playerProfile, rpcUrl: settings.rpcUrl,
@@ -419,19 +430,29 @@ export async function executeLcfsAttempt(
     closingOpponent = await opponent;
     return closingOpponent !== null;
   };
+  const prepareCandidate = async (inspection: ReadyInspection) => {
+    if (candidateState.value?.fingerprint === candidateFingerprint(inspection.mapped, inspection.plan)) return candidateState.value;
+    try { return await buildCandidate(inspection, settings, hotWalletSecret, attemptDeps); }
+    catch (error) {
+      if (!inspection.plan.replacesBonusReservation) throw error;
+      await dependencies.onSubmission?.({ lane: 'primary', status: 'failed', defender: inspection.mapped.reservationDefender,
+        bidAtlas: inspection.plan.bidAtlas, detail: `Bonus reservation replacement preparation failed: ${error instanceof Error ? error.message : String(error)}` });
+      return null;
+    }
+  };
   const refreshCandidate = async (forceAccessCheck: boolean): Promise<Extract<LcfsAttemptResult, { kind: 'blocked' }> | null> => {
     await validateAccess(forceAccessCheck);
-    const refreshed = await prepareOrRefreshCandidate(
-      candidateState.value, entry, settings, hotWalletSecret, expectedActiveRentalEndsAtMs, attemptDeps, chainNow(), warmPreparation,
-    );
-    if (refreshed.kind === 'blocked') return refreshed;
-    candidateState.value = refreshed.candidate;
+    const inspected = await inspect();
+    if ('kind' in inspected) return inspected;
+    candidateState.value = await warmPreparation(inspected) || inspected.plan.watchOnly ? null : await prepareCandidate(inspected);
     return null;
   };
 
+  const submissions: Array<{ lane: LcfsSubmissionLane; signature: string; defender: string | null; bidAtlas: number }> = [];
+  const hasTime = () => chainNow() < rentalEndsAtMs;
+
   async function executeClosingPair(opponent: string, end: number): Promise<LcfsAttemptResult> {
     const sendAtMs = end - PAIR_SEND_LEAD_MS;
-    const inspect = () => inspectFreshState(entry, settings, end, chainNow(), fetchBundle, resolveOwnedWallets);
     const ownership = await resolveOwnedWallets(settings, settings.rpcUrl);
     const ownedAddresses = Array.isArray(ownership) ? ownership : ownership.addresses;
     if (ownedAddresses.includes(opponent)) return { kind: 'blocked', reason: 'Closing opponent belongs to our player profile' };
@@ -446,6 +467,7 @@ export async function executeLcfsAttempt(
 
     async function preparePair(inspection: ReadyInspection, referenceBidAtlas: number): Promise<ClosingBid[]> {
       const { mapped, raw, plan } = inspection;
+      if (plan.replacesBonusReservation) return [];
       const currentDefender = mapped.reservationDefender;
       const currentBid = mapped.reservationBidAtlas ?? 0;
       const liveMinimum = Math.max(plan.bidAtlas, mapped.projectedExpiryTakeoverBidAtlas ?? 0);
@@ -456,7 +478,8 @@ export async function executeLcfsAttempt(
       const queued = raw.queuedRental;
       const opponentTemplate = queued ?? raw.activeRental;
       const targets: Array<{ defender: string | null; lane: PairLane; bidAtlas: number; duration: number }> = [];
-      if (currentDefender !== opponent && (!plan.watchOnly || currentDefender === settings.walletAddress)) {
+      if (currentDefender !== opponent && (bonusMaximum == null || currentDefender !== settings.walletAddress)
+        && (!plan.watchOnly || currentDefender === settings.walletAddress)) {
         const duration = plan.watchOnly && queued ? Number(queued.data.endTime - queued.data.startTime) : plan.requestedDurationSeconds;
         targets.push({ defender: currentDefender, lane: 'closing-defender', bidAtlas: currentTarget, duration });
       }
@@ -502,6 +525,14 @@ export async function executeLcfsAttempt(
     await waitForPhase('closing-reference', yajqReferenceAtMs);
     const reference = await inspect();
     if ('kind' in reference) return reference;
+    const replaceHeldBonus = async (inspection: ReadyInspection): Promise<LcfsAttemptResult | null> => {
+      if (!inspection.plan.replacesBonusReservation) return null;
+      const candidate = await prepareCandidate(inspection);
+      const signature = candidate && await submitCandidate(candidate, 'primary', true, schedule.sendAtMs);
+      return signature ? { kind: 'submitted', signature, attemptKey: lcfsAttemptKey(entry.id, end) } : null;
+    };
+    const replacement = await replaceHeldBonus(reference);
+    if (replacement) return replacement;
     const referenceBidAtlas = reference.mapped.reservationBidAtlas ?? reference.plan.bidAtlas;
     await preparePair(reference, referenceBidAtlas);
 
@@ -511,10 +542,13 @@ export async function executeLcfsAttempt(
     if (fresh.raw.funding && reference.raw.funding && fresh.raw.funding.slot < reference.raw.funding.slot) {
       return { kind: 'blocked', reason: 'T-2 closing state is older than the T-5 reference' };
     }
+    const lateReplacement = await replaceHeldBonus(fresh);
+    if (lateReplacement) return lateReplacement;
     const closingBids = await preparePair(fresh, referenceBidAtlas);
     if (!closingBids.length) return { kind: 'blocked', reason: 'No eligible closing bid fits Max Bid and the reservation terms' };
 
     return withFundingLock(settings.walletAddress, async () => {
+      if (await dependencies.hasPendingBonusBid?.()) return { kind: 'blocked', reason: 'Bonus Strategy bid confirmation pending' };
       let available = dependencies.loadBalance ? await dependencies.loadBalance(settings.walletAddress, settings.rpcUrl)
         : fresh.raw.funding ? availableAtlasFromSnapshot(settings.walletAddress, fresh.raw.funding) : null;
       if (available === null) return { kind: 'blocked', reason: 'Funding unknown for the closing bid pair' };
@@ -558,50 +592,55 @@ export async function executeLcfsAttempt(
   }
   let blocked = await refreshCandidate(false);
   if (blocked) return blocked;
-  if (closingOpponent) return executeClosingPair(closingOpponent, expectedActiveRentalEndsAtMs);
+  if (closingOpponent) return executeClosingPair(closingOpponent, rentalEndsAtMs);
   await waitForPhase('refresh', schedule.refreshAtMs);
   blocked = await refreshCandidate(true);
   if (blocked) return blocked;
-  if (closingOpponent) return executeClosingPair(closingOpponent, expectedActiveRentalEndsAtMs);
+  if (closingOpponent) return executeClosingPair(closingOpponent, rentalEndsAtMs);
   await waitForPhase('final-check', schedule.finalCheckAtMs);
   blocked = await refreshCandidate(false);
   if (blocked) return blocked;
-  if (closingOpponent) return executeClosingPair(closingOpponent, expectedActiveRentalEndsAtMs);
+  if (closingOpponent) return executeClosingPair(closingOpponent, rentalEndsAtMs);
   const sendAtMs = schedule.sendAtMs;
   // Start the final RPC and funding work before the send target if prepared.
   if (candidateState.value) await alignClock('send', sendAtMs);
   else await waitForPhase('send', sendAtMs);
-  if (chainNow() >= expectedActiveRentalEndsAtMs) return { kind: 'blocked', reason: 'Active rental ended while the LCFS transaction was being prepared' };
+  if (chainNow() >= rentalEndsAtMs) return { kind: 'blocked', reason: 'Active rental ended while the LCFS transaction was being prepared' };
 
   await validateAccess(false);
-  const sendInspection = await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets);
+  const sendInspection = await inspect();
   if ('kind' in sendInspection) return sendInspection;
   if (sendInspection.mapped.reservationDefender === YAJQ_WALLET && settings.walletAddress !== YAJQ_WALLET) {
-    return executeClosingPair(YAJQ_WALLET, expectedActiveRentalEndsAtMs);
+    return executeClosingPair(YAJQ_WALLET, rentalEndsAtMs);
   }
   if (!candidateState.value && chainNow() >= yajqReferenceAtMs) yajqReferenceBid = sendInspection.mapped.reservationBidAtlas;
-  if (sendInspection.plan.watchOnly) {
-    candidateState.value = null;
-  } else {
-    const sendFingerprint = candidateFingerprint(sendInspection.mapped, sendInspection.plan);
-    candidateState.value = candidateState.value?.fingerprint === sendFingerprint
-      ? candidateState.value
-      : await buildCandidate(sendInspection, settings, hotWalletSecret, attemptDeps);
-  }
-  if (chainNow() >= expectedActiveRentalEndsAtMs) return { kind: 'blocked', reason: 'Active rental ended during the final LCFS state check' };
+  candidateState.value = sendInspection.plan.watchOnly ? null : await prepareCandidate(sendInspection);
+  if (chainNow() >= rentalEndsAtMs) return { kind: 'blocked', reason: 'Active rental ended during the final LCFS state check' };
 
-  const submissions: Array<{ lane: LcfsSubmissionLane; signature: string; defender: string | null; bidAtlas: number }> = [];
-  const reportSkip = async (candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, detail: string) => {
+  async function reportSkip(candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, detail: string) {
     await dependencies.onSubmission?.({ lane, status: 'skipped', defender: candidate.defender, bidAtlas: candidate.bidAtlas,
-      localMs: now(), chainMs: chainNow(), remainingMs: expectedActiveRentalEndsAtMs - chainNow(), detail });
+      localMs: now(), chainMs: chainNow(), remainingMs: rentalEndsAtMs - chainNow(), detail });
     return null;
-  };
-  const hasTime = () => chainNow() < expectedActiveRentalEndsAtMs;
-  const submitCandidate = async (candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, tolerateFailure: boolean,
-    earliestSendAtMs?: number, observation?: { inspection: ReadyInspection; atMs: number }) => {
+  }
+
+  async function submitCandidate(candidate: PreparedLcfsCandidate, lane: LcfsSubmissionLane, tolerateFailure: boolean,
+    earliestSendAtMs?: number, observation?: { inspection: ReadyInspection; atMs: number }) {
     return withFundingLock(settings.walletAddress, async () => {
     try {
       if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed before submission checks');
+      if (await dependencies.hasPendingBonusBid?.()) return reportSkip(candidate, lane, 'Bonus Strategy bid confirmation pending');
+      if (candidate.replacesBonusReservation) {
+        if (replacementSubmitted) {
+          return reportSkip(candidate, lane, 'Bonus reservation replacement already attempted or settings changed');
+        }
+        const simulated = dependencies.simulateBonusReplacement
+          ? await dependencies.simulateBonusReplacement(candidate.wireTransaction)
+          : (await withRpcDeadline(AbortSignal.timeout(Math.max(1, Math.min(2_000, rentalEndsAtMs - chainNow()))),
+            () => createSolanaRpc(settings.rpcUrl).simulateTransaction(candidate.wireTransaction as Base64EncodedWireTransaction, {
+              commitment: 'processed', encoding: 'base64', sigVerify: true,
+            }).send())).value.err === null;
+        if (!simulated) return reportSkip(candidate, lane, 'Bonus reservation replacement simulation rejected the bid');
+      }
       // Funding is read before the final state check, so balance RPC latency
       // never leaves an unchecked defender/active rental behind it.
       const fundingStartedAt = now();
@@ -618,7 +657,7 @@ export async function executeLcfsAttempt(
       const fresh = observation?.inspection.raw.funding && !dependencies.loadBalance
         && now() - observation.atMs <= MAX_REACTIVE_SNAPSHOT_AGE_MS
         ? observation.inspection
-        : await inspectFreshState(entry, settings, expectedActiveRentalEndsAtMs, chainNow(), fetchBundle, resolveOwnedWallets);
+        : await inspect();
       const finalStateCheckMs = now() - stateCheckStartedAt;
       if ('kind' in fresh) return reportSkip(candidate, lane, fresh.reason);
       if (yajqReferenceBid === undefined && earliestSendAtMs === yajqReferenceAtMs) {
@@ -627,9 +666,10 @@ export async function executeLcfsAttempt(
       const available = separateBalance !== undefined ? separateBalance
         : fresh.raw.funding ? availableAtlasFromSnapshot(settings.walletAddress, fresh.raw.funding) : null;
       if (fresh.plan.watchOnly) return reportSkip(candidate, lane, 'Our wallet already holds the reservation');
+      if (fresh.plan.replacesBonusReservation !== candidate.replacesBonusReservation) return reportSkip(candidate, lane, 'Bonus reservation changed; rebuild required');
       if (fresh.mapped.reservationDefender !== candidate.defender) return reportSkip(candidate, lane, 'Defender changed during preparation; rebuild required');
       if (candidate.bidAtlas < fresh.plan.bidAtlas) return reportSkip(candidate, lane, 'Required bid increased during preparation; rebuild required');
-      if (candidate.bidAtlas > entry.maximumReservationBidAtlas) return reportSkip(candidate, lane, 'Maximum bid exceeded');
+      if (candidate.bidAtlas > fresh.plan.maximumBidAtlas) return reportSkip(candidate, lane, 'Maximum bid exceeded');
       const required = requiredAtlasFunding(fresh.mapped.rentalRateAtlasPerDay, fresh.plan.requestedDurationSeconds, candidate.bidAtlas);
       if (available == null) return reportSkip(candidate, lane, 'Funding unknown: ATLAS balance could not be checked');
       if (available < required) return reportSkip(candidate, lane, `Insufficient ATLAS: need ${required}, available ${available}`);
@@ -638,38 +678,42 @@ export async function executeLcfsAttempt(
       if (earliestSendAtMs !== undefined && chainNow() < earliestSendAtMs) {
         await waitUntil(earliestSendAtMs - clockOffsetMs);
       }
+      if (candidate.replacesBonusReservation && dependencies.canReplaceBonusReservation && !await dependencies.canReplaceBonusReservation()) {
+        return reportSkip(candidate, lane, 'Bonus reservation replacement settings changed');
+      }
       // Intent persistence is asynchronous too. Never send after it crossed the deadline.
       if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed while recording intent');
+      if (candidate.replacesBonusReservation) replacementSubmitted = true;
       (dependencies.recordPendingFunding ?? recordPendingFunding)(settings.walletAddress, candidate.wireTransaction, required);
       const startedAt = now();
       const sentChainMs = chainNow();
       const signature = await (dependencies.submitPrepared
         ? dependencies.submitPrepared(candidate.wireTransaction)
         : submitPreparedToHelius(candidate.wireTransaction,
-          AbortSignal.timeout(Math.max(1, expectedActiveRentalEndsAtMs - sentChainMs))));
+          AbortSignal.timeout(Math.max(1, rentalEndsAtMs - sentChainMs))));
       submissions.push({ lane, signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas });
       await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
-        localMs: startedAt, chainMs: sentChainMs, remainingMs: expectedActiveRentalEndsAtMs - sentChainMs,
+        localMs: startedAt, chainMs: sentChainMs, remainingMs: rentalEndsAtMs - sentChainMs,
         fundingCheckMs, finalStateCheckMs, submitDurationMs: now() - startedAt });
       return signature;
     } catch (error) {
       await dependencies.onSubmission?.({ lane, status: 'failed', defender: candidate.defender, bidAtlas: candidate.bidAtlas,
-        localMs: now(), chainMs: chainNow(), remainingMs: expectedActiveRentalEndsAtMs - chainNow(), detail: error instanceof Error ? error.message : String(error) });
+        localMs: now(), chainMs: chainNow(), remainingMs: rentalEndsAtMs - chainNow(), detail: error instanceof Error ? error.message : String(error) });
       if (!tolerateFailure) throw error;
       return null;
     }
     });
-  };
+  }
 
   let primarySignature: string | null = null;
-  if (candidateState.value) primarySignature = await submitCandidate(candidateState.value, 'primary', false, sendAtMs);
+  if (candidateState.value) primarySignature = await submitCandidate(candidateState.value, 'primary', Boolean(candidateState.value.replacesBonusReservation), sendAtMs);
   const monitorClosingWindow = dependencies.monitorAfterPrimary ?? dependencies.now === undefined;
   if (!monitorClosingWindow) {
     if (!primarySignature) return { kind: 'blocked', reason: candidateState.value ? 'Final LCFS checks prevented submission' : 'self-defender at send time: no challenger appeared' };
-    return { kind: 'submitted', signature: primarySignature, attemptKey: lcfsAttemptKey(entry.id, expectedActiveRentalEndsAtMs) };
+    return { kind: 'submitted', signature: primarySignature, attemptKey: lcfsAttemptKey(entry.id, rentalEndsAtMs) };
   }
 
-  const warmAtMs = expectedActiveRentalEndsAtMs - 2_000;
+  const warmAtMs = rentalEndsAtMs - 2_000;
   const warmBaseSource = candidateState.value?.bidAtlas ?? sendInspection.mapped.reservationBidAtlas;
   const warmBase = warmBaseSource == null ? null : calculateWarmUpBid(warmBaseSource, entry.maximumReservationBidAtlas);
   const warmSet = new Set(settings.warmUpAddresses);
@@ -682,18 +726,18 @@ export async function executeLcfsAttempt(
   const pollMs = Math.max(100, dependencies.monitorIntervalMs ?? Math.ceil(1_000 / settings.rpcRequestsPerSecond));
   let nextPollMs = chainNow() + pollMs;
   while (hasTime()) {
-    if (chainNow() < nextPollMs) await waitUntil(Math.min(expectedActiveRentalEndsAtMs, nextPollMs) - clockOffsetMs);
+    if (chainNow() < nextPollMs) await waitUntil(Math.min(rentalEndsAtMs, nextPollMs) - clockOffsetMs);
     if (!hasTime()) break;
     nextPollMs = chainNow() + pollMs;
     let observed: Awaited<ReturnType<typeof fetchBundle>>;
     try { observed = await fetchBundle(entry.contractAddress, settings.rpcUrl); }
     catch { continue; } // A later fresh read may recover; do not use stale state.
     const observedAtMs = now();
-    if (!hasTime() || observed.mapped.activeRentalEndsAtMs !== expectedActiveRentalEndsAtMs
+    if (!hasTime() || observed.mapped.activeRentalEndsAtMs !== rentalEndsAtMs
       || (generation !== undefined && observed.mapped.activeRentalIdentity !== generation)) break;
     if (yajqReferenceBid === undefined && chainNow() >= yajqReferenceAtMs) yajqReferenceBid = observed.mapped.reservationBidAtlas;
     const observedNowMs = Number.isFinite(observed.raw.nowSeconds) ? Math.max(chainNow(), observed.raw.nowSeconds * 1_000) : chainNow();
-    const observedPlan = planLcfsReservation(entry, observed.mapped, deriveWalletPosition(observed.mapped, owned), observedNowMs);
+    const observedPlan = await planReservation(observed.raw, observed.mapped, deriveWalletPosition(observed.mapped, owned), observedNowMs);
     if (observedPlan.kind === 'blocked' || observedPlan.watchOnly) { warmCandidate = null; continue; }
     const inspected = { ...observed, plan: observedPlan };
     const defender = inspected.mapped.reservationDefender;
@@ -726,7 +770,7 @@ export async function executeLcfsAttempt(
     } catch (error) {
       warmCandidate = null;
       await dependencies.onSubmission?.({ lane, status: 'failed', defender, bidAtlas: inspected.plan.bidAtlas,
-        localMs: now(), chainMs: chainNow(), remainingMs: expectedActiveRentalEndsAtMs - chainNow(),
+        localMs: now(), chainMs: chainNow(), remainingMs: rentalEndsAtMs - chainNow(),
         detail: `Counter preparation failed: ${error instanceof Error ? error.message : String(error)}` });
       continue;
     }
@@ -737,7 +781,7 @@ export async function executeLcfsAttempt(
 
   const firstSignature = primarySignature ?? submissions[0]?.signature;
   if (!firstSignature) return { kind: 'blocked', reason: 'No LCFS transaction was submitted before the rental ended' };
-  return { kind: 'submitted', signature: firstSignature, attemptKey: lcfsAttemptKey(entry.id, expectedActiveRentalEndsAtMs) };
+  return { kind: 'submitted', signature: firstSignature, attemptKey: lcfsAttemptKey(entry.id, rentalEndsAtMs) };
 }
 function decodeBase58(value: string): Uint8Array {
   const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';

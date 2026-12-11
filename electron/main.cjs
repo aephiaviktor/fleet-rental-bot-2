@@ -348,7 +348,7 @@ async function pollBonusStrategy() {
       const localEndMs = endsAtMs === null ? null : Date.now() + endsAtMs - nowMs;
       checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check));
       const position = bonusReservationPosition(fleet.raw, settings);
-      const plan = planBonusReservation(entry, rule, snapshot, position === 'ours', nowMs);
+      const plan = planBonusReservation(entry, rule, snapshot, position === 'ours', nowMs, settings.lcfsLeadTimeSeconds);
       const row = {
         contractAddress: contract, fleetName: snapshot.fleetName || entry.label, faction, checkedAtMs, position,
         demand: bonusDemandContext(fleet.raw),
@@ -403,7 +403,7 @@ async function pollBonusStrategy() {
 }
 
 async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntryIds = null) {
-  const [{ evaluateLcfsEligibility, executeLcfsAttempt, lcfsAttemptKey }, state] = await Promise.all([
+  const [{ evaluateLcfsEligibility, executeLcfsAttempt, lcfsAttemptKey, lcfsSchedule }, state] = await Promise.all([
     domainModule('lcfs'), readLcfsState(),
   ]);
   const attempted = new Set(state.attempts.map((attempt) => attempt.key));
@@ -448,16 +448,53 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
         await requireAephiaAccess(true);
         if (!await recordLcfsAttempt(key, 'started')) return;
         emitLcfsStatus(entry.id, 'sending', 'Preparing LCFS bid and monitoring live reservation state');
+        const [{ loadWatchlist }, { loadBonusSettings, readPendingBonusBid, isPendingBonusBid },
+          { isShortBonusReservation }, { withRpcDeadline, withUrgentRpcPriority }, { createSolanaRpc }] = await Promise.all([
+          domainModule('watchlist-store'), domainModule('bonus-store'), domainModule('bonus-bid-evidence'),
+          domainModule('rpc-fetch-limiter'), import('@solana/kit'),
+        ]);
         const [latestWatchlist, latestSettings] = await Promise.all([
-          (await domainModule('watchlist-store')).loadWatchlist(watchlistPath()), loadRuntimeSettings(),
+          loadWatchlist(watchlistPath()), loadRuntimeSettings(),
         ]);
         const latestEntry = latestWatchlist.entries.find((candidate) => candidate.id === entry.id);
         if (!latestEntry) throw new Error('Watchlist entry no longer exists');
         if (latestEntry.contractAddress !== entry.contractAddress) throw new Error('Rental contract changed after this LCFS attempt was scheduled');
-        const { withUrgentRpcPriority } = await domainModule('rpc-fetch-limiter');
+        const directory = app.getPath('userData');
+        const historyFile = historyDatabasePath();
+        const profile = latestSettings.playerProfile;
+        const bonusRuleFor = async () => (await loadBonusSettings(directory, profile)).rules
+          .find(rule => rule.contractAddress === latestEntry.contractAddress && rule.maximumBidAtlas > 0);
+        const bonusRule = await bonusRuleFor();
+        const legacyLcfsPrepareAtMs = lcfsSchedule(decision.plan.activeRentalEndsAtMs, latestSettings.lcfsLeadTimeSeconds).prepareAtMs;
+        const hasPendingBonusBid = async () => {
+          const pending = await readPendingBonusBid(directory, latestSettings.walletAddress, latestEntry.contractAddress);
+          return pending ? withRpcDeadline(AbortSignal.timeout(1_200),
+            () => isPendingBonusBid(createSolanaRpc(latestSettings.rpcUrl), pending)).catch(() => true) : false;
+        };
         const outcome = await withUrgentRpcPriority(sharedDatabasePath(), () => executeLcfsAttempt(
           latestEntry, latestSettings, latestSettings.hotWalletSecret, undefined, {
             validateAccess: (force = false) => requireAephiaAccess(force),
+            hasPendingBonusBid,
+            ...(bonusRule && {
+              bonusMaximumBidAtlas: bonusRule.maximumBidAtlas,
+              verifyShortBonusReservation: (raw, mapped) => withRpcDeadline(AbortSignal.timeout(3_000),
+                () => isShortBonusReservation(raw, mapped, latestEntry, latestSettings, directory, historyFile, legacyLcfsPrepareAtMs)),
+              canReplaceBonusReservation: async () => {
+                const [currentWatchlist, currentRule, currentSettings] = await Promise.all([
+                  loadWatchlist(watchlistPath()), bonusRuleFor(), loadRuntimeSettings(),
+                ]);
+                const current = currentWatchlist.entries.find(row => row.id === latestEntry.id);
+                return current?.lcfs && current.enabled && current.canSafelyOperate
+                  && current.contractAddress === latestEntry.contractAddress
+                  && current.requestedDurationSeconds === latestEntry.requestedDurationSeconds
+                  && current.maximumReservationBidAtlas === latestEntry.maximumReservationBidAtlas
+                  && current.maximumRentalRateAtlasPerDay === latestEntry.maximumRentalRateAtlasPerDay
+                  && currentRule?.maximumBidAtlas === bonusRule.maximumBidAtlas
+                  && currentSettings.useHeliusSender && currentSettings.playerProfile === profile
+                  && currentSettings.walletAddress === latestSettings.walletAddress
+                  && currentSettings.rpcUrl === latestSettings.rpcUrl;
+              },
+            }),
             onTiming: async event => {
               await recordLcfsAttempt(`timing:${key}:${event.phase}`, 'timing', JSON.stringify(event));
               if (event.phase === 'closing-reference') {
@@ -481,8 +518,8 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
             recordIntent: async (wire, amount) => {
               const { getTransactionDecoder, getSignatureFromTransaction } = await import('@solana/kit');
               const signature = getSignatureFromTransaction(getTransactionDecoder().decode(Buffer.from(wire, 'base64')));
-              (await domainModule('rental-history')).recordBidIntent(path.join(app.getPath('userData'), 'rental-history.sqlite'), latestSettings.playerProfile, {
-                signature, contract: latestEntry.contractAddress, borrower: latestSettings.walletAddress, currency: 'Atlas', amount,
+              (await domainModule('rental-history')).recordBidIntent(historyFile, profile, {
+                signature, contract: latestEntry.contractAddress, borrower: latestSettings.walletAddress, currency: 'Atlas', amount, source: 'lcfs',
               });
             },
           }, decision.plan.activeRentalEndsAtMs,

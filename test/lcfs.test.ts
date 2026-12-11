@@ -142,6 +142,53 @@ test('LCFS watch stands down at send time and submits nothing when no challenger
   assert.deepEqual(intents, []);
 });
 
+test('LCFS replaces a verified short Bonus reservation once and validates both caps, pending bids and simulation', async () => {
+  const watched = { ...snapshot, activeRentalEndsAtMs: 100_000, reservationIdentity: 'short-bonus',
+    reservationDefender: 'my-wallet', reservationBidAtlas: 10, minimumTakeoverBidAtlas: 11,
+    projectedExpiryTakeoverBidAtlas: 12 };
+  const target = { ...entry, requestedDurationSeconds: 3 * 86_400, maximumReservationBidAtlas: 20 };
+  async function run(options: Partial<import('../src/lcfs.js').LcfsDependencies> = {}) {
+    let nowMs = 60_000;
+    const sent: string[] = [];
+    const prepared: Array<[string, number]> = [];
+    const result = await executeLcfsAttempt(target,
+      { ...DEFAULT_SETTINGS, useHeliusSender: true, walletAddress: 'my-wallet', playerProfile: 'our-profile' },
+      'stored-secret', undefined, {
+        bonusMaximumBidAtlas: 15,
+        verifyShortBonusReservation: async () => true,
+        simulateBonusReplacement: async () => true,
+        loadBalance: async () => 1_000,
+        recordPendingFunding: () => {},
+        resolveOwnedWallets: async () => ['my-wallet'],
+        now: () => nowMs,
+        waitUntil: async (targetMs) => { nowMs = targetMs; },
+        monitorAfterPrimary: true,
+        monitorIntervalMs: 1_000,
+        fetchBundle: async () => ({ raw: {} as never, mapped: watched }),
+        build: async ({ plan }) => {
+          if (plan.kind === 'ready') prepared.push([plan.action, plan.requestedDurationSeconds]);
+          return [];
+        },
+        prepareTransaction: async () => 'replacement-wire',
+        submitPrepared: async (candidate) => { sent.push(candidate); return 'replacement-signature'; },
+        ...options,
+      }, 100_000);
+    return { result, sent, prepared };
+  }
+  const success = await run();
+  assert.equal(success.result.kind, 'submitted');
+  assert.deepEqual(success.prepared, [['rebid', 3 * 86_400]]);
+  assert.deepEqual(success.sent, ['replacement-wire']);
+  for (const options of [
+    { bonusMaximumBidAtlas: 11 },
+    { verifyShortBonusReservation: async () => false },
+    { canReplaceBonusReservation: async () => false },
+    { simulateBonusReplacement: async () => false },
+    { loadBalance: async () => 311 },
+    { hasPendingBonusBid: async () => true },
+  ]) assert.deepEqual((await run(options)).sent, []);
+});
+
 test('LCFS watch becomes a real counter-bid when a stranger outbids before send', async () => {
   let nowMs = 60_000;
   const waits: number[] = [];
@@ -429,7 +476,7 @@ test('Settings exposes LCFS lead time under Fleet Reservations', async () => {
   assert.match(renderer, /lcfsLeadTimeSeconds/);
   assert.match(main, /decision\.prepareAtMs/);
   assert.match(main, /decision\.sendAtMs/);
-  assert.doesNotMatch(lcfs, /simulateTransaction/);
+  assert.match(lcfs, /if \(candidate\.replacesBonusReservation\) \{[\s\S]*?simulateTransaction/);
 });
 
 

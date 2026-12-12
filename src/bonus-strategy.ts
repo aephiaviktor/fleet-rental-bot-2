@@ -241,10 +241,11 @@ type BonusAttemptResult = { status: 'waiting' | 'warning' | 'pending' | 'submitt
 
 export async function executeBonusBid(
   entry: BonusEntry, rule: BonusRule, fleet: BonusFleet, settings: RuntimeSettings,
-  dataDirectory: string, historyFile: string, stillEnabled: () => Promise<boolean>,
+  dataDirectory: string, historyFile: string, stillEnabled: () => Promise<boolean>, openingOnly = false,
 ): Promise<BonusAttemptResult> {
   const waiting = (detail: string): BonusAttemptResult => ({ status: 'waiting', detail });
   const warning = (detail: string): BonusAttemptResult => ({ status: 'warning', detail });
+  if (openingOnly && fleet.raw.queuedRental) return waiting('Reservation already has a bid');
   const { walletAddress, playerProfile, rpcUrl } = settings;
   const senderSettings = { ...settings, ...settings.bonusSender };
   const contract = entry.contractAddress;
@@ -274,6 +275,7 @@ export async function executeBonusBid(
     commitment: 'confirmed', encoding: 'base64', sigVerify: true,
   }).send();
   const fresh = await readBonusFleet(contract, rpcUrl);
+  if (openingOnly && fresh.raw.queuedRental) return waiting('Reservation already has a bid');
   const fleetAddress = fresh.raw.contract.data.fleet;
   if (fleetAddress !== fleet.raw.contract.data.fleet) return waiting('Rental fleet changed · refreshing quote');
   const metadata = await readBonusFleetMetadata(rpc, [fleetAddress]);

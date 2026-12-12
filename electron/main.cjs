@@ -18,6 +18,7 @@ const lcfsTimers = new Map();
 let lcfsStateWrite = Promise.resolve();
 let bonusTimer = null;
 let bonusPolling = false;
+let bonusStartupPending = true;
 let bonusGeneration = 0;
 let bonusStatus = { profile: '', rows: {}, message: '' };
 let bonusStatusScope = null;
@@ -270,7 +271,7 @@ async function pollBonusStrategy() {
   };
   try {
     const [{ loadBonusSettings, loadBonusSchedule, saveBonusSchedule }, { loadWatchlist }, settings,
-      { nextBonusCheck }, { selectBonusEntries, resolveBonusFaction, pollBonusFleets, chainNow,
+      { nextBonusCheck, BONUS_RPC_RETRY_MS }, { selectBonusEntries, resolveBonusFaction, pollBonusFleets, chainNow,
         bonusReservationPosition, planBonusReservation, executeBonusBid }, { bonusDemandContext }] = await Promise.all([
       domainModule('bonus-store'), domainModule('watchlist-store'), loadRuntimeSettings(),
       domainModule('bonus-schedule'), domainModule('bonus-strategy'), domainModule('bonus-demand'),
@@ -293,24 +294,32 @@ async function pollBonusStrategy() {
     const previous = bonusSchedule?.key === key ? bonusSchedule.checks : await loadBonusSchedule(directory, profile, wallet);
     if (!current()) return;
     const checks = new Map();
-    const due = [];
+    const work = [];
+    let scheduleChanged = false;
+    const startup = bonusStartupPending;
     const startedAtMs = Date.now();
     for (const candidate of armed) {
       const { contractAddress } = candidate.entry;
       const check = previous.get(contractAddress);
-      if (check?.nextAtMs > startedAtMs) {
-        checks.set(contractAddress, check);
-      } else {
-        due.push(candidate);
+      const due = !check || check.nextAtMs <= startedAtMs;
+      if (due) {
         checks.set(contractAddress, nextBonusCheck(startedAtMs, null, check, true));
+        scheduleChanged = true;
+      } else {
+        checks.set(contractAddress, check);
       }
+      if (due || startup) work.push({ ...candidate, openingOnly: !due });
       if (bonusStatusScope === marketCache.key && bonusStatus.rows[contractAddress]) {
         status.rows[contractAddress] = bonusStatus.rows[contractAddress];
       }
     }
-    schedule = { key, checks, save: due.length || checks.size !== previous.size
+    schedule = { key, checks, save: scheduleChanged || checks.size !== previous.size
       ? () => saveBonusSchedule(directory, profile, wallet, checks) : null };
-    if (!due.length) return;
+    if (!work.length) {
+      bonusStartupPending = false;
+      return;
+    }
+    if (startup) nextPollAtMs = startedAtMs + BONUS_RPC_RETRY_MS;
     await requireAephiaAccess();
     const { withRpcDeadline } = await domainModule('rpc-fetch-limiter');
     if (!current()) return;
@@ -321,24 +330,25 @@ async function pollBonusStrategy() {
     }
     if (!current()) return;
     const { fleets, outsideFaction } = await withRpcDeadline(AbortSignal.timeout(12_000), () => pollBonusFleets(
-      due.map(({ entry }) => entry.contractAddress), settings.rpcUrl, faction,
+      work.map(({ entry }) => entry.contractAddress), settings.rpcUrl, faction,
     ));
     if (outsideFaction.size) status.message = `${outsideFaction.size} FCFS rule(s) paused outside ${faction}.`;
-    const work = due.map(({ entry, rule }) => ({ entry, fleet: fleets.get(entry.contractAddress), rule }));
-    work.sort((a, b) => (a.fleet?.snapshot.minimumDurationSeconds ?? Infinity) - (b.fleet?.snapshot.minimumDurationSeconds ?? Infinity));
+    const duration = ({ entry }) => fleets.get(entry.contractAddress)?.snapshot.minimumDurationSeconds ?? Infinity;
+    work.sort((a, b) => duration(a) - duration(b));
     const checkedAtMs = Date.now();
-    for (const { entry, fleet, rule } of work) {
+    for (const { entry, rule, openingOnly } of work) {
       if (!current()) break;
       const contract = entry.contractAddress;
       const check = previous.get(contract);
+      const fleet = fleets.get(contract);
       if (outsideFaction.has(contract)) {
-        checks.set(contract, nextBonusCheck(checkedAtMs, null));
+        if (!openingOnly) checks.set(contract, nextBonusCheck(checkedAtMs, null));
         status.rows[contract] = { status: 'waiting', detail: `Fleet outside ${faction}` };
         observed[contract] = null;
         continue;
       }
       if (!fleet) {
-        checks.set(contract, nextBonusCheck(checkedAtMs, null, check));
+        if (!openingOnly) checks.set(contract, nextBonusCheck(checkedAtMs, null, check));
         status.rows[contract] = { status: 'warning', detail: 'Live rental state unavailable' };
         continue;
       }
@@ -346,7 +356,7 @@ async function pollBonusStrategy() {
       const nowMs = chainNow(fleet);
       const endsAtMs = snapshot.activeRentalEndsAtMs;
       const localEndMs = endsAtMs === null ? null : Date.now() + endsAtMs - nowMs;
-      checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check));
+      if (!openingOnly) checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check));
       const position = bonusReservationPosition(fleet.raw, settings);
       const plan = planBonusReservation(entry, rule, snapshot, position === 'ours', nowMs, settings.lcfsLeadTimeSeconds);
       const row = {
@@ -357,18 +367,27 @@ async function pollBonusStrategy() {
         requiredAtlas: plan.kind === 'ready' ? plan.requiredAtlas : null,
       };
       observed[contract] = row;
+      if (openingOnly && position !== 'empty') {
+        status.rows[contract] = row;
+        continue;
+      }
       try {
         const outcome = await withRpcDeadline(AbortSignal.timeout(15_000), () => executeBonusBid(
           entry, rule, fleet, { ...settings, faction }, directory, historyDatabasePath(), async () => {
             await requireAephiaAccess();
             return Boolean(current());
-          },
+          }, openingOnly,
         ));
         status.rows[contract] = { ...row, ...outcome };
       } catch {
-        checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check, true));
-        status.rows[contract] = { ...row, status: 'warning', detail: 'FCFS checks unavailable · retry scheduled' };
+        if (!openingOnly) checks.set(contract, nextBonusCheck(checkedAtMs, localEndMs, check, true));
+        status.rows[contract] = { ...row, status: 'warning', detail: openingOnly
+          ? 'Startup FCFS check unavailable' : 'FCFS checks unavailable · retry scheduled' };
       }
+    }
+    if (current()) {
+      bonusStartupPending = false;
+      nextPollAtMs = Infinity;
     }
   } catch {
     status.message = 'Bonus Strategy is waiting for valid access and fresh rental data.';
@@ -379,7 +398,7 @@ async function pollBonusStrategy() {
   } finally {
     if (current() && schedule) {
       bonusSchedule = schedule;
-      nextPollAtMs = Math.min(...Array.from(schedule.checks.values(), check => check.nextAtMs));
+      nextPollAtMs = Math.min(nextPollAtMs, ...Array.from(schedule.checks.values(), check => check.nextAtMs));
       for (const [contract, check] of schedule.checks) {
         status.rows[contract] = { ...status.rows[contract], nextCheckAtMs: check.nextAtMs };
       }

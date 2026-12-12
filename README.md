@@ -46,8 +46,9 @@ FCFS is saved per Player Profile and uses the signing wallet. When Helius Sender
 Bonus Strategy, FCFS submits through the configured RPC without a Sender tip.
 For fleets also in Fleet Reservations, FCFS checks that the fleet is enabled and safe.
 
-FCFS checks only enabled fleets, batching those due in the same cycle. It checks a newly
-enabled fleet once to establish its schedule, checks 10 seconds after the active rental ends,
+FCFS checks only enabled fleets. At startup it checks those fleets for open reservations in a batch,
+even when a regular check is scheduled for later. The extra check can place an opening bid and keeps the saved check time.
+FCFS checks a newly enabled fleet once to establish its schedule, checks 10 seconds after the active rental ends,
 and then checks every 24 hours until the next handover. If the next rental has yet to activate
 at handover, it retries once a minute for up to five minutes. Check times survive restarts.
 

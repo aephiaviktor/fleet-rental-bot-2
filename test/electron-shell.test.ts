@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { nextBonusCheck } from '../src/bonus-schedule.js';
+import { BONUS_RPC_RETRY_MS, nextBonusCheck } from '../src/bonus-schedule.js';
 import { BONUS_MARKET_CACHE_MS } from '../src/bonus-store.js';
 import { selectBonusEntries } from '../src/bonus-strategy.js';
 
@@ -36,9 +36,12 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
   let rentalEnd: number | null = now + 120_000;
   let timerDelay: number | undefined;
   let failingBid: string | undefined;
+  let marketUnavailable = false;
   let status: { rows: Record<string, { nextCheckAtMs: number; detail?: string }> };
   const batches: string[][] = [];
   const attempts: string[] = [];
+  const openingAttempts: string[] = [];
+  const occupied = new Set<string>();
   const armed = (contractAddress: string) => ({ contractAddress, fcfs: true, maximumBidAtlas: 4000, market: true as const });
   let rules = [armed('one'), armed('two'), armed('later'), { ...armed('disabled'), fcfs: false }, armed('unsafe')];
   let saved = new Map([['later', { nextAtMs: now + day, handoverAtMs: null }], ['disabled', { nextAtMs: now, handoverAtMs: null }]]);
@@ -54,29 +57,33 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
     },
     'bonus-demand': { bonusDemandContext: () => ({ revision: 'rental' }) },
     'watchlist-store': { loadWatchlist: async () => ({ entries: [{ ...armed('unsafe'), enabled: true, canSafelyOperate: false }] }) },
-    'bonus-schedule': { nextBonusCheck },
+    'bonus-schedule': { nextBonusCheck, BONUS_RPC_RETRY_MS },
     'rpc-fetch-limiter': { withRpcDeadline: (_signal: AbortSignal, operation: () => unknown) => operation() },
     'bonus-strategy': {
       selectBonusEntries, resolveBonusFaction: async () => 'MUD', chainNow: () => now,
       pollBonusFleets: async (contracts: string[]) => {
         batches.push(Array.from(contracts));
+        if (marketUnavailable) throw new Error('RPC unavailable');
         return { outsideFaction: new Set(), fleets: new Map(contracts.map(contract => [contract, {
+          raw: contract,
           snapshot: { activeRentalEndsAtMs: rentalEnd, rentalRateAtlasPerDay: contract === 'one' ? 441 : 3500, minimumDurationSeconds: 86400 },
         }])) };
       },
-      bonusReservationPosition: () => 'empty',
+      bonusReservationPosition: (contract: string) => occupied.has(contract) ? 'other' : 'empty',
       planBonusReservation: () => ({ kind: 'blocked' }),
-      executeBonusBid: async ({ contractAddress }: { contractAddress: string }) => {
+      executeBonusBid: async ({ contractAddress }: { contractAddress: string }, _rule: unknown, _fleet: unknown,
+        _settings: unknown, _directory: unknown, _historyFile: unknown, _stillEnabled: unknown, openingOnly: boolean) => {
         attempts.push(contractAddress);
+        if (openingOnly) openingAttempts.push(contractAddress);
         if (contractAddress === failingBid) throw new Error('RPC timed out');
         return { status: 'waiting', detail: 'Our bid is holding' };
       },
     },
   };
-  const start = () => runInNewContext(`${source}\npollBonusStrategy;`, {
+  const start = (startup = false) => runInNewContext(`${source}\npollBonusStrategy;`, {
     AbortSignal, Date: { now: () => now }, clearTimeout: () => { timerDelay = undefined; },
     setTimeout: (_callback: () => void, delay: number) => { timerDelay = delay; },
-    bonusGeneration: 0, bonusTimer: null, bonusPolling: false, bonusSchedule: null, bonusStatus: { profile: '', rows: {} },
+    bonusGeneration: 0, bonusTimer: null, bonusPolling: false, bonusStartupPending: startup, bonusSchedule: null, bonusStatus: { profile: '', rows: {} },
     bonusStatusScope: null, bonusMarketCaches: new Map(),
     mainWindow: { isDestroyed: () => false, webContents: { send(_channel: string, value: typeof status) { status = value; } } },
     app: { getPath: () => '/data' }, watchlistPath: () => '/watchlist', historyDatabasePath: () => '/history',
@@ -126,6 +133,34 @@ test('FCFS checks due fleets at any rate, resumes its saved schedule, and retrie
   await poll();
   assert.equal(timerDelay, undefined);
   assert.equal(saved.size, 0);
+
+  rules = [armed('open'), armed('occupied'), { ...armed('disabled'), fcfs: false }, armed('unsafe')];
+  occupied.add('occupied');
+  const checkAtMs = now + day;
+  saved.set('open', { nextAtMs: checkAtMs, handoverAtMs: null });
+  saved.set('occupied', { nextAtMs: checkAtMs, handoverAtMs: null });
+  rentalEnd = now + 5 * day;
+  const startupPoll = start(true);
+  const attemptsBeforeStartup = attempts.length;
+  marketUnavailable = true;
+  await startupPoll();
+  assert.equal(attempts.length, attemptsBeforeStartup);
+  assert.equal(timerDelay, BONUS_RPC_RETRY_MS);
+  now += BONUS_RPC_RETRY_MS;
+  marketUnavailable = false;
+  await startupPoll();
+  assert.deepEqual(batches.at(-1), ['open', 'occupied']);
+  assert.deepEqual(attempts.slice(attemptsBeforeStartup), ['open']);
+  assert.deepEqual(openingAttempts, ['open']);
+  assert.equal(status!.rows.open.nextCheckAtMs, checkAtMs);
+  assert.equal(status!.rows.occupied.nextCheckAtMs, checkAtMs);
+  const batchesAfterStartup = batches.length;
+  await startupPoll();
+  assert.equal(batches.length, batchesAfterStartup);
+  now = checkAtMs;
+  await startupPoll();
+  assert.deepEqual(attempts.slice(-2), ['open', 'occupied']);
+  assert.deepEqual(openingAttempts, ['open']);
 });
 
 test('renderer uses a restrictive content security policy', async () => {

@@ -65,24 +65,25 @@ test('an open slot uses the minimum contract duration and one day of rent as pre
   assert.equal(higherFloor.kind === 'ready' && higherFloor.bidAtlas, 3_100);
 });
 
-test('LCFS fleets use the configured duration for early bids and honor both strategies’ limits', () => {
+test('FCFS bids use the contract minimum duration and Bonus Strategy cap even on LCFS fleets', () => {
   const overlap = { ...entry, lcfs: true, requestedDurationSeconds: 3 * 86_400,
-    maximumRentalRateAtlasPerDay: 3_000, maximumReservationBidAtlas: 3_100 };
+    maximumRentalRateAtlasPerDay: 7_000, maximumReservationBidAtlas: 7_500 };
+  const bonusRule = { ...rule, maximumBidAtlas: 24_000 };
+  const live = { ...snapshot, rentalRateAtlasPerDay: 7_717.5 };
   const nowMs = endsAt - 60_000;
-  const plan = planBonusReservation(overlap, rule, snapshot, false, nowMs);
+  const plan = planBonusReservation(overlap, bonusRule, live, false, nowMs);
   assert.equal(plan.kind, 'ready');
   if (plan.kind !== 'ready') return;
-  assert.equal(plan.requestedDurationSeconds, 3 * 86_400);
-  assert.equal(plan.requiredAtlas, 12_000);
-  assert.equal(plan.maximumBidAtlas, 3_100);
+  assert.equal(plan.requestedDurationSeconds, 86_400);
+  assert.equal(plan.bidAtlas, 7_717.5);
+  assert.equal(plan.requiredAtlas, 15_435);
+  assert.equal(plan.maximumBidAtlas, 24_000);
   assert.equal(plan.sendDeadlineMs, endsAt - 30_001);
   for (const blocked of [
-    planBonusReservation(overlap, rule, { ...snapshot, currentMinimumBidAtlas: 3_101 }, false, nowMs),
-    planBonusReservation(overlap, { ...rule, maximumBidAtlas: 2_999 }, snapshot, false, nowMs),
-    planBonusReservation({ ...overlap, maximumRentalRateAtlasPerDay: 2_999 }, rule, snapshot, false, nowMs),
-    planBonusReservation({ ...overlap, requestedDurationSeconds: 25 * 86_400 }, rule, snapshot, false, nowMs),
-    planBonusReservation(overlap, rule, snapshot, false, endsAt - 30_000),
-    planBonusReservation(overlap, rule, snapshot, true, nowMs),
+    planBonusReservation(overlap, bonusRule, { ...live, currentMinimumBidAtlas: 24_001 }, false, nowMs),
+    planBonusReservation(overlap, { ...bonusRule, maximumBidAtlas: 7_717.49 }, live, false, nowMs),
+    planBonusReservation(overlap, bonusRule, live, false, endsAt - 30_000),
+    planBonusReservation(overlap, bonusRule, live, true, nowMs),
   ]) assert.equal(blocked.kind, 'blocked');
 });
 

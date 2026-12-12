@@ -25,7 +25,7 @@ const { fetchAllMaybeContractState, fetchAllMaybeRentalState, getFleetDecoder, R
   '@sly-rentals/core/codama',
 ) as typeof import('@sly-rentals/core/codama');
 type BonusEntry = Pick<FleetWatchEntry, 'contractAddress' | 'enabled' | 'canSafelyOperate'>
-  & Partial<Pick<FleetWatchEntry, 'lcfs' | 'requestedDurationSeconds' | 'maximumRentalRateAtlasPerDay' | 'maximumReservationBidAtlas'>>;
+  & Partial<Pick<FleetWatchEntry, 'lcfs'>>;
 
 export function selectBonusEntries(rules: readonly BonusRule[], watchlist: readonly BonusEntry[]) {
   const watched = new Map(watchlist.map(entry => [entry.contractAddress, entry]));
@@ -56,17 +56,14 @@ export function planBonusReservation(
   const sendDeadlineMs = entry.lcfs ? Math.min(bonusDeadlineMs, lcfsSchedule(endMs, lcfsLeadTimeSeconds).prepareAtMs - 1) : bonusDeadlineMs;
   if (entry.lcfs && nowMs > sendDeadlineMs && nowMs <= bonusDeadlineMs) return blocked('Fleet Reservations is handling the closing window');
   if (nowMs > sendDeadlineMs) return blocked('Overbidding closed · under 24h left');
-  const durationSeconds = entry.lcfs ? entry.requestedDurationSeconds : snapshot.minimumDurationSeconds;
-  if (durationSeconds == null || !Number.isSafeInteger(durationSeconds) || durationSeconds <= 0
-    || durationSeconds < snapshot.minimumDurationSeconds || durationSeconds > snapshot.maximumDurationSeconds) {
-    return blocked(entry.lcfs ? 'Fleet Reservations duration is outside Allowed Days' : 'Minimum rental duration unavailable');
+  const durationSeconds = snapshot.minimumDurationSeconds;
+  if (!Number.isSafeInteger(durationSeconds) || durationSeconds <= 0 || durationSeconds > snapshot.maximumDurationSeconds) {
+    return blocked('Minimum rental duration unavailable');
   }
   const rate = snapshot.rentalRateAtlasPerDay;
   const minimum = snapshot.currentMinimumBidAtlas ?? snapshot.minimumTakeoverBidAtlas;
   if (!Number.isFinite(rate) || rate <= 0 || minimum == null || !Number.isFinite(minimum) || minimum < 0) return blocked('Live bid quote unavailable');
-  const maximumRentalRateAtlasPerDay = entry.lcfs ? entry.maximumRentalRateAtlasPerDay : rule.maximumBidAtlas;
-  if (maximumRentalRateAtlasPerDay == null || (entry.lcfs && rate > maximumRentalRateAtlasPerDay)) return blocked('Rental rate exceeds Fleet Reservations Max rate/d');
-  const maximumBidAtlas = entry.lcfs ? Math.min(rule.maximumBidAtlas, entry.maximumReservationBidAtlas ?? 0) : rule.maximumBidAtlas;
+  const maximumBidAtlas = rule.maximumBidAtlas;
   const bidAtlas = Math.max(rate, minimum);
   if (bidAtlas > maximumBidAtlas) return blocked('Required premium exceeds Max bid');
   return {
@@ -76,7 +73,7 @@ export function planBonusReservation(
     bidAtlas,
     requestedDurationSeconds: durationSeconds,
     maximumBidAtlas,
-    maximumRentalRateAtlasPerDay,
+    maximumRentalRateAtlasPerDay: maximumBidAtlas,
     activeRentalEndsAtMs: endMs,
     expiresAtMs: endMs,
     requiredAtlas: requiredAtlasFunding(rate, durationSeconds, bidAtlas),

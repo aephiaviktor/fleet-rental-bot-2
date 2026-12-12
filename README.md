@@ -53,7 +53,8 @@ at handover, it retries once a minute for up to five minutes. Check times surviv
 
 The bot uses the contract's
 minimum allowed duration and an opening ATLAS premium of one day's rate, raised if the
-protocol minimum requires it. A rival can be overbid repeatedly while the active rental
+protocol minimum requires it. FCFS uses the Bonus Strategy Max bid even when LCFS is enabled.
+A rival can be overbid repeatedly while the active rental
 has at least 24 hours left and the required premium fits the fleet's Max bid. The funding
 check includes the premium and prepaid rent. A bid still holding at handover becomes
 a paid rental.

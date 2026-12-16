@@ -4,7 +4,11 @@
 <main class="app-main"><section id="reservations-panel" class="panel app-panel"><div class="panel-toolbar"><div><h2>Fleet Reservation Rules</h2><p>Enter a next-gen rental contract directly in the table. Live fleet and reservation data updates automatically.</p></div><div class="toolbar-actions"><button id="update-btn" class="update-btn" type="button" title="Check for updates" aria-label="Check for updates">↻ Update</button></div></div><div class="rules-table-scroll"><table class="rules-table"><thead><tr id="table-head"></tr></thead><tbody id="rental-rules-body"></tbody><tfoot><tr><td id="table-footer" class="add-row-cell"><button id="add-rule-row-btn" type="button">+ Add Row</button></td></tr></tfoot></table></div><p id="lcfs-outcome-note" class="lcfs-outcome-note" role="status" hidden></p><p class="zero-bid-note">*Zero bids are shown as Points by assumption. The recorded on-chain bid fields do not distinguish 0 Points from 0 ATLAS.</p><div class="actions"><span id="save-state">Saved</span></div></section><section id="snipper-panel" class="panel" hidden>
   <div class="panel-toolbar"><div><h2>Sniper Strategy</h2>
     <p>Auto-rent matching fleets in your faction. The first matching rule wins. Existing listings are skipped at startup.</p></div>
-    <button id="snipper-save" type="button" disabled>Check rules</button></div>
+    <div class="toolbar-actions">
+      <button id="sniper-import" type="button" disabled title="Append new rules as disabled drafts. Keep local settings.">Import JSON</button>
+      <button id="sniper-export" type="button" disabled title="Export all valuation and custom rules without general settings">Export JSON</button>
+      <button id="snipper-save" type="button" disabled>Check rules</button>
+    </div></div>
   <p id="snipper-status" role="status"></p>
   <div id="snipper-preview" role="status"></div>
   <p id="snipper-result" role="status"></p>

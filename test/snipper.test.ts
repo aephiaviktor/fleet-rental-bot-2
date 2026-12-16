@@ -308,6 +308,7 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
 
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { exportSniperRules, importSniperRules } from '../src/sniper-transfer.js';
 import { preferences } from '../src/snipper.js';
 
 test('Renderer hides the strategy by default and creates ordered ship conditions with a final daily cap', async () => {
@@ -337,8 +338,13 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
     return elements.get(id)!;
   }
   const data = preferences(':memory:','mock');
+  let file = '';
+
   const context = {
-    window:{fleetRentalBot:{loadSnipper:async()=>data,checkSniper:async()=>({
+    window:{fleetRentalBot:{loadSnipper:async()=>data,
+      exportSniperRules:async (rows:typeof defaults)=>{file=exportSniperRules(rows);return true;},
+      importSniperRules:async ()=>importSniperRules(file),
+      checkSniper:async()=>({
       count:0,scanned:2,at:Date.now(),expires:Date.now()+300000,matches:[]})}},
     document:{addEventListener:(_name:string,fn:()=>void)=>fn()},
     $,
@@ -351,6 +357,30 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   assert.ok($('open-snipper').hidden);
   runInNewContext("applySnipperSetting({useSStrategy:true,playerProfile:'mock'})",context);
   assert.equal($('open-snipper').hidden,false);
+  await runInNewContext('editSnipper(false)',context);
+  file=exportSniperRules({valuations:[valuation],rules:[imp]});
+  await $('sniper-import').onclick!();
+  assert.equal(data.config.valuations[0].on,false);
+  assert.equal(data.config.rules[0].on,false);
+  assert.equal($('snipper-save').textContent,'Check rules');
+  await runInNewContext('editSnipper(true)',context);
+  assert.equal($('snipper-save').textContent,'Save rules');
+  data.config.rules[0].on=true;
+  await $('sniper-import').onclick!();
+  assert.equal(data.config.rules.length,1);
+  assert.equal(data.config.rules[0].on,true);
+  assert.equal(data.config.valuations.length,1);
+  file=exportSniperRules({valuations:[{...valuation,days:2}],rules:[]});
+  await $('sniper-import').onclick!();
+  assert.equal($('snipper-save').textContent,'Check rules');
+  assert.deepEqual(data.config.valuations.map(v=>v.days),[12,2]);
+  await $('sniper-export').onclick!();
+  assert.equal(importSniperRules(file).valuations.length,2);
+  file='invalid';
+  await $('sniper-import').onclick!();
+  assert.equal(data.config.valuations.length,2);
+  assert.match($('snipper-result').textContent,/Invalid JSON/);
+  data.config.rules.length=data.config.valuations.length=0;
   await runInNewContext('editSnipper(false)',context);
   $('snipper-add').onclick!();
   const row = () => $('snipper-rules').children[1].children;
@@ -470,4 +500,28 @@ test('Incomplete scan cannot be saved as a successful zero-match check and is re
   assert.throws(()=>checker.authorize(context,defaults,strategy));
   assert.equal((await checker.check(context,strategy)).count,0);
   assert.deepEqual(checker.authorize(context,defaults,strategy),strategy);
+});
+
+test('Sniper JSON copies only ordered rules and never imports activation or profile settings',()=>{
+  const config={...defaults,valuations:[valuation],rules:[imp,{...imp,days:2,on:false}],
+    walletAddress:key(12),hotWalletSecret:'secret',playerProfile:key(10)};
+  const json=exportSniperRules(config);
+  const parsed=JSON.parse(json);
+  assert.deepEqual(Object.keys(parsed),['format','version','valuations','rules']);
+  assert.ok(!json.includes('secret'));
+  assert.equal(config.rules[0].on,true);
+  parsed.rules[0].on=true;
+  parsed.valuations[0].on=true;
+  parsed.maxCost=1;
+  assert.deepEqual(importSniperRules(JSON.stringify(parsed)),{
+    valuations:[{...valuation,on:false}],rules:[{...imp,on:false},{...imp,days:2,on:false}]});
+});
+
+test('Sniper JSON rejects malformed, incomplete or incompatible files before merging',()=>{
+  const file=JSON.parse(exportSniperRules({valuations:[valuation],rules:[imp]}));
+  assert.throws(()=>importSniperRules(' '.repeat(1048577)),/limit/);
+  assert.throws(()=>importSniperRules(JSON.stringify({...file,version:2})),/Unsupported/);
+  assert.throws(()=>importSniperRules(JSON.stringify({...file,rules:[{...imp,conditions:[]}]})),/condition/);
+  file.valuations[0].ships[0].name='Unknown';
+  assert.throws(()=>importSniperRules(JSON.stringify(file)),/Choose a ship/);
 });

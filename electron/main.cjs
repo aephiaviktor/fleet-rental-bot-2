@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 const { spawn } = require('node:child_process');
-const { app, BrowserWindow, ipcMain, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } = require('electron');
 const { configureInstance } = require('./instance.cjs');
 const { getHotWalletAddressFromSecret } = require('./wallet-secret.cjs');
 const { buildWindowsPortableUpdateScript, compareVersions, parseLatestRelease } = require('./update-policy.cjs');
@@ -806,6 +806,31 @@ function refreshSnipper() {
         && aephiaAccessState.tokenKey === aephiaTokenKey(settings.aephiaApiKey),
       message => { snipperMessage = message; });
   })().catch(() => { if (generation === strategyGeneration) snipperMessage = 'Could not load strategy'; });
+}
+
+for (const action of ['import', 'export']) {
+  ipcMain.handle('sniper:' + action, async (event, rows) => {
+    requireTrustedUpdaterRenderer(event);
+    const { importSniperRules, exportSniperRules, maxRuleBytes } = await domainModule('sniper-transfer');
+    const filters = [{ name: 'Sniper rules', extensions: ['json'] }];
+    if (action === 'export') {
+      const json = exportSniperRules(rows);
+      const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+        title: 'Export Sniper rules', defaultPath: 'Sniper-rules-' + INSTANCE.instance + '.json', filters,
+      });
+      if (canceled) return false;
+      if (path.extname(filePath).toLowerCase() !== '.json') throw new Error('Choose a .json filename.');
+      await fs.writeFile(filePath, json, 'utf8');
+      return true;
+    }
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: 'Import Sniper rules', properties: ['openFile'], filters,
+    });
+    if (canceled) return null;
+    const stat = await fs.stat(filePaths[0]);
+    if (!stat.isFile() || stat.size > maxRuleBytes) throw new Error('Select a JSON file up to 1 MB.');
+    return importSniperRules(await fs.readFile(filePaths[0], 'utf8'));
+  });
 }
 
 for (const action of ['load', 'check', 'save', 'status']) {

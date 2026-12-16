@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('fleetRentalBot', {
   loadRentalHistory: (refresh = false) => ipcRenderer.invoke('history:load', refresh),
   loadAtlasEarnings: (refresh = false) => ipcRenderer.invoke('earnings:load', refresh),
   loadSnipper: () => ipcRenderer.invoke('snipper:load'),
+  exportSniperRules: rows => ipcRenderer.invoke('sniper:export', rows),
+  importSniperRules: () => ipcRenderer.invoke('sniper:import'),
   checkSniper: (profile, config) => ipcRenderer.invoke('sniper:check', profile, config),
   saveSnipper: (profile, config) => ipcRenderer.invoke('snipper:save', profile, config),
   snipperStatus: () => ipcRenderer.invoke('snipper:status'),

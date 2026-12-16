@@ -303,9 +303,62 @@ function showSnipperPreview(result) {
   root.append(table);
 }
 
+function setSniperBusy(busy) {
+  for (const id of ['snipper-save','snipper-form','sniper-import','sniper-export']) $(id).disabled = busy;
+}
+
+async function transferSniperRules(importing) {
+  if (!snipperData || $('snipper-form').disabled) return;
+  const generation = ++snipperRequest;
+  const { valuations, rules } = snipperData.config;
+  const result = $('snipper-result');
+  setSniperBusy(true);
+  try {
+    if (!importing) {
+      const saved = await snipperApi.exportSniperRules({ valuations, rules });
+      if (saved && generation === snipperRequest) {
+        result.className = '';
+        result.textContent = 'JSON exported. Local settings and activation states stay with this profile.';
+      }
+      return;
+    }
+    const rows = await snipperApi.importSniperRules();
+    if (!rows || generation !== snipperRequest) return;
+    let added = 0;
+    const append = (current, incoming, key) => {
+      const seen = new Set(current.map(key));
+      for (const row of incoming) {
+        const id = key(row);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        current.push({...row,on:false});
+        added++;
+      }
+    };
+    append(valuations, rows.valuations, r => JSON.stringify([r.days,r.minimum,r.ships.map(s=>[s.name,s.maxRate])]));
+    append(rules, rows.rules, r => JSON.stringify([r.days,r.maxRate,r.conditions.map(c=>[c.key,c.value])]));
+    const skipped = rows.valuations.length + rows.rules.length - added;
+    result.className = '';
+    if (!added) {
+      result.textContent = 'All rules already exist. No changes made.';
+      return;
+    }
+    snipperChanged();
+    renderValuation();
+    renderSnipperRules();
+    result.textContent = 'Imported ' + added + ' disabled · ' + skipped + ' duplicates skipped. Check rules, select On and save. Saved rules remain active.';
+  } catch (error) {
+    if (generation !== snipperRequest) return;
+    result.className = 'warning';
+    result.textContent = error.message.replace(/^Error invoking remote method 'sniper:[^']+': (Error: )?/, '');
+  } finally {
+    if (generation === snipperRequest) setSniperBusy(!snipperData);
+  }
+}
+
 async function editSnipper(save) {
   const generation = ++snipperRequest;
-  $('snipper-save').disabled = $('snipper-form').disabled = true;
+  setSniperBusy(true);
   const checking = save && !(snipperCheckedUntil > Date.now() || snipperDisableOnly);
   $('snipper-result').className = '';
   $('snipper-result').textContent = checking ? 'Checking market…' : save ? 'Saving…' : 'Loading…';
@@ -356,7 +409,7 @@ async function editSnipper(save) {
     $('snipper-result').className = 'warning';
     $('snipper-result').textContent = error.message.replace(/^Error invoking remote method 'snipp?er:[^']+': (?:Error: )?/, '');
   } finally {
-    if (generation === snipperRequest) $('snipper-save').disabled = $('snipper-form').disabled = !snipperData;
+    if (generation === snipperRequest) setSniperBusy(!snipperData);
   }
 }
 document.addEventListener('DOMContentLoaded', () => {
@@ -384,6 +437,8 @@ document.addEventListener('DOMContentLoaded', () => {
     snipperData.config.rules.push({ on:false, days:24, conditions:[], maxRate:null });
     renderSnipperRules();
   };
+  $('sniper-import').onclick = () => transferSniperRules(true);
+  $('sniper-export').onclick = () => transferSniperRules(false);
   $('snipper-save').onclick = () => void editSnipper(true);
   setInterval(async () => {
     if ($('snipper-panel').hidden || !snipperData) return;

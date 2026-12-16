@@ -808,7 +808,7 @@ function refreshSnipper() {
   })().catch(() => { if (generation === strategyGeneration) snipperMessage = 'Could not load strategy'; });
 }
 
-for (const action of ['load', 'save', 'status']) {
+for (const action of ['load', 'check', 'save', 'status']) {
   ipcMain.handle('snipper:' + action, async (event, profile, config) => {
     requireTrustedUpdaterRenderer(event);
     if (action === 'status') {
@@ -816,12 +816,24 @@ for (const action of ['load', 'save', 'status']) {
       return { ...stopStrategy.status(), message: snipperMessage };
     }
     await requireAephiaAccess();
-    const { preferences } = await domainModule('snipper');
-    const settings = await loadRuntimeSettings();
-    if (!settings.useSStrategy || !settings.playerProfile) throw new Error('Enable Use S Strategy and select a profile');
-    if (action === 'save' && (profile !== settings.playerProfile || !config)) throw new Error('Reload rules for this profile');
-    const result = preferences(sharedDatabasePath(), settings.playerProfile, action === 'save' ? config : undefined);
-    if (action === 'save') refreshSnipper();
+    const [{preferences}, {ruleChecker}, {loadSettings}] = await Promise.all([
+      domainModule('snipper'), domainModule('snipper-check'), domainModule('settings-store'),
+    ]);
+    const { useSStrategy, playerProfile, rpcUrl, walletAddress } = await loadSettings(settingsPath());
+    if (!useSStrategy || !playerProfile) throw new Error('Enable Use S Strategy and select a profile');
+    if (action !== 'load' && (profile !== playerProfile || !config)) throw new Error('Reload rules for this profile');
+    const context = { playerProfile, rpcUrl, walletAddress };
+    if (action === 'check') return ruleChecker.check(context, config);
+    let result = preferences(sharedDatabasePath(), playerProfile);
+    if (action === 'save') {
+      const checked = ruleChecker.authorize(context, result.config, config);
+      const activeRules = value => JSON.stringify({ ...value,
+        rules: value.rules.filter(rule => rule.on), valuations: value.valuations.filter(rule => rule.on) });
+      const restart = activeRules(result.config) !== activeRules(checked);
+      result = preferences(sharedDatabasePath(), profile, checked);
+      ruleChecker.reset();
+      if (restart) refreshSnipper();
+    }
     return { ...result, message: snipperMessage };
   });
 }

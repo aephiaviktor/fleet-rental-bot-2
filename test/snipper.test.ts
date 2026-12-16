@@ -8,10 +8,11 @@ import { join } from 'node:path';
 import { defaults, firstMatch, validateStrategy, type Metrics, type Rule } from '../src/snipper-rules.js';
 import { claim, openStrategyStore, saveStrategy, strategyFor } from '../src/snipper-store.js';
 import { DEFAULT_SETTINGS } from '../src/settings-store.js';
-import { prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
+import { cacheShipCatalog, prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
 import { ATLAS_MINT } from '../src/funding.js';
 import { createSenderTransactionPreparer } from '../src/lcfs.js';
 import { rentalSdk } from '../src/rental-sdk.js';
+import { createRuleChecker, scanMarket } from '../src/snipper-check.js';
 import { listingAt, opportunity } from '../src/snipper.js';
 
 const key = (n: number) => getAddressDecoder().decode(Buffer.alloc(32,n));
@@ -25,7 +26,7 @@ const valuation = {on:true, days:12, minimum:1000, ships:[
 ]};
 
 test('Valuation sums mixed fleets, checks the floor separately and accepts exact boundaries', () => {
-  const config = validateStrategy({...defaults,valuation});
+  const config = validateStrategy({...defaults,valuations:[valuation]});
   const match = (taps:number,tips:number,rate:number) => firstMatch(config,{...listing,rate},
     {...fleet,ships:new Map([['Armstrong IMP Tap',taps],['Armstrong IMP Tip',tips],['Opal Jet',100]])});
   assert.equal(match(0,1,50),undefined);
@@ -41,21 +42,21 @@ test('Valuation sums mixed fleets, checks the floor separately and accepts exact
 
 test('Valuation wins priority and its minimum does not restrict independent custom rules',()=>{
   const fallback:Rule = {...imp,conditions:[{key:'minCargo',value:100}]};
-  const config = validateStrategy({...defaults,valuation,rules:[fallback]});
+  const config = validateStrategy({...defaults,valuations:[valuation],rules:[fallback]});
   assert.equal(firstMatch(config,listing,fleet)?.days,12);
   assert.equal(firstMatch(config,listing,{...fleet,ships:new Map()})?.days,24);
-  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,minimum:null}}),/Min fleet/);
-  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,ships:[]}}),/at least one/);
-  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,ships:[...valuation.ships,valuation.ships[0]]}}),/one valuation/);
-  assert.throws(()=>validateStrategy({...strategy,valuation}),/Custom Rules/);
+  assert.throws(()=>validateStrategy({...config,valuations:[{...valuation,minimum:null}]}),/Min fleet/);
+  assert.throws(()=>validateStrategy({...config,valuations:[{...valuation,ships:[]}]}),/at least one/);
+  assert.throws(()=>validateStrategy({...config,valuations:[{...valuation,ships:[...valuation.ships,valuation.ships[0]]}]}),/one valuation/);
+  assert.throws(()=>validateStrategy({...strategy,valuations:[valuation]}),/Custom Rules/);
   const old = JSON.parse(JSON.stringify(strategy));
-  delete old.valuation;
+  delete old.valuations;
   assert.deepEqual(validateStrategy(old),strategy);
 });
 
-test('Snipper defaults off, validates every daily cap and applies first matching rule', () => {
+test('Sniper Strategy defaults off, validates every daily cap and applies first matching rule', () => {
   assert.equal(DEFAULT_SETTINGS.useSStrategy,false);
-  assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[],valuation:{on:false,days:24,minimum:null,ships:[]}});
+  assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[],valuations:[]});
   assert.equal(firstMatch(validateStrategy(strategy),listing,fleet)?.days,24);
   assert.equal(firstMatch({...strategy,maxCost:6000},listing,fleet)?.days,2);
   assert.equal(firstMatch(strategy,{...listing,rate:3001},fleet),undefined);
@@ -153,12 +154,13 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
   const c = require('@sly-rentals/core/codama');
   const ws = new (require('ws').WebSocketServer)({port:0,host:'127.0.0.1'});
   await once(ws,'listening');
+  t.after(()=>ws.close());
   const dir = mkdtempSync(join(tmpdir(),'snipper-loop-'));
   const file = join(dir,'test.db');
   const profile = key(3);
   const db = openStrategyStore(file);
   const rule: Rule = {...imp,conditions:[{key:'minCargo',value:100}]};
-  saveStrategy(db,profile,{...strategy,valuation:mode==='custom'?defaults.valuation:valuation,
+  saveStrategy(db,profile,{...strategy,valuations:mode==='custom'?[]:[valuation],
     rules:mode==='valuation'?[]:[rule,rule]});
   const sdk = rentalSdk();
   const {privateKey, publicKey} = generateKeyPairSync('ed25519');
@@ -202,6 +204,8 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
   const methods: string[]=[];
   const messages: string[]=[];
   const sent: unknown[]=[];
+  let scanning = false;
+  const batches: number[]=[];
   t.mock.method(globalThis,'fetch',async (_url:string, init:RequestInit)=>{
     const {method,params,id} = JSON.parse(String(init.body));
     methods.push(method);
@@ -210,9 +214,15 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
       case 'getAccountInfo': value=accounts.get(params[0]) ?? null; break;
       case 'getProgramAccounts':
         if (params[0]===sage) return Response.json({jsonrpc:'2.0',id,result:[{pubkey:key(17),account:account(sage,ship)}]});
-        value=[{pubkey:key(11),account:listing}]; break;
+        value=Array.from({length:scanning?51:1},(_,i)=>({pubkey:key(11+i),account:listing})); break;
       case 'getLatestBlockhash': value={blockhash:empty,lastValidBlockHeight:200};break;
-      case 'getMultipleAccounts': value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)];
+      case 'getMultipleAccounts':
+        if (scanning) {
+          batches.push(params[0].length);
+          value=params[0].map((k:string)=>account(sage,k===rosterKey?roster:bytes));
+          break;
+        }
+        value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)];
         if (params[0].includes(rosterKey)) value.push(account(sage,roster));
         break;
       case 'sendTransaction': sent.push(params[1]); return Response.json({jsonrpc:'2.0',id,result:'mock'});
@@ -220,6 +230,17 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
     }
     return Response.json({jsonrpc:'2.0',id,result:{context:{slot:12},value}});
   });
+  if (mode==='both') {
+    scanning=true;
+    const market = await scanMarket({rpcUrl:'http://127.0.0.1:'+ws.address().port,playerProfile:profile,walletAddress:wallet},
+      Promise.resolve(new Map([[key(17),'Armstrong IMP']])));
+    assert.equal(market.fleets.length,51);
+    assert.equal(market.fleets[0].metrics.ships?.get('Armstrong IMP'),1);
+    assert.deepEqual(batches,[100,2]);
+    assert.equal(sent.length,0);
+    scanning=false;
+    methods.length=0;
+  }
   const stop = startStrategy(file,{...DEFAULT_SETTINGS,useSStrategy:true,playerProfile:profile,walletAddress:wallet,
     hotWalletSecret:secret,heliusApiKey:'test',rpcUrl:'http://127.0.0.1:'+ws.address().port},()=>true,m=>messages.push(m));
   try {
@@ -239,7 +260,7 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
     assert.equal(methods.filter(m=>m==='getMultipleAccounts').length,1);
     assert.equal(db.prepare('SELECT days FROM snipper_attempts').get()?.days, mode==='custom'?24:12);
     assert.equal(db.prepare('SELECT status FROM snipper_attempts').get()?.status,'Pending');
-  } finally { stop(); ws.close(); db.close(); rmSync(dir,{recursive:true}); }
+  } finally { stop(); db.close(); rmSync(dir,{recursive:true}); }
 });
 
 import { readFileSync } from 'node:fs';
@@ -259,6 +280,8 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
     onclick?: () => void;
     onchange?: () => void;
     oninput?: () => void;
+    querySelectorAll() { return []; }
+    prepend(...items: Element[]) { this.children.unshift(...items); }
     append(...items: Element[]) { this.children.push(...items); }
     replaceChildren() { this.children = []; }
     add(item:Element) { this.append(item); }
@@ -272,7 +295,8 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   }
   const data = preferences(':memory:','mock');
   const context = {
-    window:{fleetRentalBot:{loadSnipper:async()=>data}},
+    window:{fleetRentalBot:{loadSnipper:async()=>data,checkSnipper:async()=>({
+      count:0,scanned:2,at:Date.now(),expires:Date.now()+300000,matches:[]})}},
     document:{addEventListener:(_name:string,fn:()=>void)=>fn()},
     $,
     el:(_tag:string,text:string)=>Object.assign(new Element(),{textContent:text}),
@@ -302,7 +326,8 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   assert.equal(data.config.rules[0].maxRate,3000);
   assert.equal(data.config.rules[0].conditions[0].value,'Armstrong IMP');
   assert.equal(data.config.rules[0].on,false);
-  const columns = () => $('snipper-valuation').children;
+  $('snipper-add-valuation').onclick!();
+  const columns = () => $('snipper-valuation').children[0].children.slice(1);
   assert.equal(columns().at(-1)!.children[0].textContent,'Min fleet value/d');
   assert.equal(columns().at(-1)!.children[1].value,'');
   assert.equal(columns()[0].children[1].disabled,true);
@@ -316,6 +341,12 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   const minimum=columns().at(-1)!.children[1];
   minimum.valueAsNumber=500;
   minimum.oninput!();
+  assert.equal(columns()[0].children[1].disabled,true);
+  assert.equal(row()[0].disabled,true);
+  assert.equal($('snipper-save').textContent,'Check rules');
+  await runInNewContext('editSnipper(true)',context);
+  assert.equal($('snipper-save').textContent,'Save rules');
+  assert.equal(row()[0].disabled,false);
   const enable=columns()[0].children[1];
   assert.equal(enable.disabled,false);
   enable.checked=true;
@@ -325,6 +356,75 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   assert.ok(!options(fields()[0].children[1]).includes('Opal Jet'));
   assert.ok(!fields()[1].children[0].children.some(x=>x.value==='minQty'||x.value==='maxQty'));
   columns().at(-2)!.onclick!();
+  assert.equal($('snipper-save').textContent,'Check rules');
+  assert.equal(columns()[0].children[1].disabled,true);
   assert.ok(!options(columns()[5].children[1]).includes('Opal Jet'));
   assert.equal(columns().at(-1)!.children[0].textContent,'Min fleet value/d');
+});
+
+test('Multiple valuations preserve the old rule and choose the first eligible duration',()=>{
+  const legacy = JSON.parse(JSON.stringify({...defaults,valuation}));
+  delete legacy.valuations;
+  assert.deepEqual(validateStrategy(legacy).valuations,[valuation]);
+  assert.deepEqual(validateStrategy({...legacy,valuation:{on:false,days:24,ships:[],minimum:null}}).valuations,[]);
+  const other = {...valuation,days:2};
+  const config = validateStrategy({...defaults,valuations:[valuation,other]});
+  assert.equal(firstMatch(config,listing,fleet)?.days,12);
+  assert.equal(firstMatch(config,{...listing,maxDays:3},fleet)?.days,2);
+  assert.equal(firstMatch({...config,valuations:[other,valuation]},listing,fleet)?.days,2);
+});
+
+test('Read-only checks include disabled rows, reuse snapshots and bind activation to the checked settings',async()=>{
+  let now=1000, scans=0, catalogs=0;
+  const checker=createRuleChecker(async (_settings,catalog)=>{
+    scans++;
+    await catalog;
+    return {at:now,fleets:[{name:'Example',contract:key(1),listing,metrics:fleet}]};
+  },cacheShipCatalog(async()=>{catalogs++; return new Map();},()=>now),()=>now);
+  const context={rpcUrl:'https://mock.invalid',walletAddress:key(3),playerProfile:key(4)};
+  const config={...defaults,valuations:[{...valuation,on:false},{...valuation,on:false,days:3}],
+    rules:[{...imp,on:false,conditions:[{key:'minCargo' as const,value:10}]}]};
+  const enabled=structuredClone(config);
+  enabled.valuations[1].on=true;
+  enabled.rules[0].on=true;
+  assert.throws(()=>checker.authorize(context,defaults,enabled));
+  const result=await checker.check(context,config);
+  assert.equal(result.count,1);
+  assert.deepEqual(result.matches.map(m=>[m.rule,m.days,m.value,m.total]),[
+    ['Valuation 1',12,6000,36000],['Valuation 2',3,6000,9000],['Custom 1',24,null,72000]]);
+  assert.ok(config.valuations.every(v=>!v.on));
+  assert.deepEqual(checker.authorize(context,defaults,enabled),enabled);
+  assert.throws(()=>checker.authorize({...context,playerProfile:key(5)},defaults,enabled));
+  assert.throws(()=>checker.authorize(context,defaults,{...enabled,maxCost:400000}));
+  assert.throws(()=>checker.authorize(context,defaults,{...enabled,valuations:enabled.valuations.slice().reverse()}));
+  const second=await checker.check(context,{...config,maxCost:5000});
+  assert.equal(second.cached,true);
+  assert.equal(second.count,0);
+  assert.equal(scans,1);
+  assert.throws(()=>checker.authorize(context,defaults,enabled));
+  await checker.check(context,config);
+  now+=300000;
+  assert.throws(()=>checker.authorize(context,defaults,enabled));
+  assert.deepEqual(checker.authorize(context,enabled,config),config);
+  await checker.check(context,config);
+  assert.equal(scans,2);
+  assert.equal(catalogs,1);
+  await checker.check({...context,playerProfile:key(5)},config);
+  assert.equal(scans,3);
+  now+=86400000;
+  await checker.check(context,config);
+  assert.equal(catalogs,2);
+});
+
+test('Incomplete scan cannot be saved as a successful zero-match check and is retried',async()=>{
+  let scans=0;
+  const checker=createRuleChecker(async()=>{
+    if (++scans===1) throw new Error('partial result');
+    return {at:Date.now(),fleets:[]};
+  },async()=>new Map());
+  const context={rpcUrl:'https://mock.invalid',walletAddress:key(3),playerProfile:key(4)};
+  await assert.rejects(checker.check(context,strategy),/incomplete/);
+  assert.throws(()=>checker.authorize(context,defaults,strategy));
+  assert.equal((await checker.check(context,strategy)).count,0);
+  assert.deepEqual(checker.authorize(context,defaults,strategy),strategy);
 });

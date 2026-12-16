@@ -74,12 +74,12 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
   const enabled = config.rules.filter(rule => rule.on);
   async function initialize() {
     if (!settings.useSStrategy) return info('Off');
-    if (!config.valuation.on && !enabled.length) return info('No enabled rules');
+    if (!config.valuations.some(v => v.on) && !enabled.length) return info('No enabled rules');
     if (!wallet || !profile || !settings.hotWalletSecret) return info('Set a player profile and signing wallet');
     if (config.sender && !settings.heliusApiKey?.trim() && !(new URL(rpcUrl).hostname.endsWith('.helius-rpc.com') && new URL(rpcUrl).searchParams.get('api-key'))) return info('Add a Helius project key in Settings');
     const sdk = rentalSdk();
     const rpc = createSolanaRpc(rpcUrl);
-    const needsRoster = config.valuation.on || enabled.some(rule => rule.conditions.some(c => c.key === 'ship' || c.key === 'exclude'));
+    const needsRoster = config.valuations.some(v => v.on) || enabled.some(rule => rule.conditions.some(c => c.key === 'ship' || c.key === 'exclude'));
     const [factionName, protocol, catalog, borrower, clock] = await Promise.all([
       resolveBonusFaction(profile, rpcUrl), sdk.fetchConfig(rpcUrl), needsRoster ? shipCatalog(rpcUrl) : undefined,
       sdk.deriveBorrowerState(wallet), sdk.fetchChainNowSeconds(rpcUrl),

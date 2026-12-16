@@ -1,4 +1,45 @@
 let snipperData;
+let snipperCheckedUntil = 0;
+let snipperDisableOnly = false;
+let snipperDirty = false;
+let snipperOriginal = new Set();
+
+function updateSnipperAction() {
+  $('snipper-save').textContent = snipperCheckedUntil > Date.now() || snipperDisableOnly ? 'Save rules' : 'Check rules';
+}
+
+function snipperChanged(rule, disableOnly = false) {
+  snipperDisableOnly = disableOnly && !snipperDirty;
+  if (!disableOnly) snipperDirty = true;
+  snipperCheckedUntil = 0;
+  $('snipper-preview').replaceChildren();
+  if (rule) rule.on = false;
+  for (const item of [...snipperData.config.valuations,...snipperData.config.rules]) {
+    if (!snipperOriginal.has(item)) item.on = false;
+  }
+  for (const box of $('snipper-form').querySelectorAll('input[data-activation]')) {
+    box.checked = box.rule.on;
+    box.disabled = !box.checked;
+  }
+  updateSnipperAction();
+}
+
+function activation(rule,label) {
+  const box = snipperField('checkbox',rule.on,label,on=>{
+    rule.on = on;
+    if (!snipperCheckedUntil) {
+      box.disabled = !on;
+      snipperDisableOnly = !snipperDirty;
+    }
+    updateSnipperAction();
+    if (rule.ships) renderSnipperRules();
+  });
+  box.rule = rule;
+  box.setAttribute('data-activation','');
+  box.disabled = !rule.on && snipperCheckedUntil <= Date.now();
+  return box;
+}
+
 let snipperRequest = 0;
 const snipperApi = window.fleetRentalBot;
 function applySnipperSetting(settings) {
@@ -55,28 +96,43 @@ function shipSelect(value, excluded, update) {
 }
 
 function renderValuation() {
-  const root = $('snipper-valuation');
-  root.replaceChildren();
-  const valuation = snipperData.config.valuation;
+  const list = $('snipper-valuation');
+  list.replaceChildren();
+  const rules = snipperData.config.valuations;
+  rules.forEach((valuation,index) => {
+    const row = el('div',null,'snipper-valuation-row');
+    row.rule = valuation;
+    list.append(row);
+    valuationFields(row,valuation);
+    const move = offset => {
+      const target = index + offset;
+      if (target < 0 || target >= rules.length) return;
+      snipperChanged();
+      rules.splice(target,0,...rules.splice(index,1));
+      renderValuation();
+    };
+    const controls = el('div',null,'snipper-controls');
+    controls.append(snipperButton('↑','Move valuation up',()=>move(-1)),
+      snipperButton('↓','Move valuation down',()=>move(1)),
+      snipperButton('×','Delete valuation',()=>{
+        rules.splice(index,1);
+        snipperChanged(null,true);
+        renderValuation();
+        renderSnipperRules();
+      }));
+    row.prepend(controls);
+  });
+}
+
+function valuationFields(root,valuation) {
   const entries = valuation.ships;
   function column(title, control) {
     const label = el('label');
     label.append(el('span',title), control);
     root.append(label);
   }
-  const enabled = snipperField('checkbox',valuation.on,'Enable Fleet Valuation',on => {
-    valuation.on = on;
-    renderSnipperRules();
-  });
-  const ready = () => entries.length && entries.every(item => item.name && item.maxRate > 0)
-    && valuation.minimum > 0 && Number.isInteger(valuation.days) && valuation.days > 0;
-  function check() {
-    enabled.disabled = !valuation.on && !ready();
-    $('snipper-valuation-note').textContent = ready() ? '' :
-      'Enter days, at least one ship with Max rent/d and a positive Min fleet value/d to enable this rule.';
-  }
-  column('On',enabled);
-  column('Days',snipperField('number',valuation.days,'Valuation days',v => { valuation.days=v; check(); }));
+  column('On',activation(valuation,'Enable Fleet Valuation'));
+  column('Days',snipperField('number',valuation.days,'Valuation days',v => { valuation.days=v; }));
   entries.forEach((item,index) => {
     const otherShips = new Set(entries.filter(other => other !== item).map(other => other.name));
     column('Ship',shipSelect(item.name,otherShips,name => {
@@ -84,8 +140,9 @@ function renderValuation() {
       renderValuation();
       renderSnipperRules();
     }));
-    column('Max rent/d',snipperField('number',item.maxRate,'Max rent/d per ship',v => { item.maxRate=v; check(); }));
+    column('Max rent/d',snipperField('number',item.maxRate,'Max rent/d per ship',v => { item.maxRate=v; }));
     root.append(snipperButton('×','Remove ' + (item.name || 'ship'),() => {
+      snipperChanged(valuation);
       entries.splice(index,1);
       if (!entries.length) valuation.on = false;
       renderValuation();
@@ -93,6 +150,7 @@ function renderValuation() {
     }));
   });
   const add = snipperButton('+ Add Ship','Add ship valuation',() => {
+    snipperChanged(valuation);
     entries.push({name:'', maxRate:null});
     renderValuation();
   });
@@ -100,12 +158,12 @@ function renderValuation() {
   root.append(add);
   const minimum = snipperField('number',valuation.minimum,'Min fleet value/d',v => {
     valuation.minimum = Number.isFinite(v) ? v : null;
-    check();
+
   });
   minimum.required = true;
   minimum.min = '0.00000001';
   column('Min fleet value/d',minimum);
-  check();
+
 }
 
 function conditionValue(condition) {
@@ -118,8 +176,7 @@ function conditionValue(condition) {
     return input;
   }
   if (key !== 'crew') {
-    const valuation = snipperData.config.valuation;
-    const excluded = new Set(valuation.on ? valuation.ships.map(s => s.name) : []);
+    const excluded = new Set(snipperData.config.valuations.filter(v=>v.on).flatMap(v=>v.ships.map(s=>s.name)));
     return shipSelect(value, excluded, next => condition.value = next);
   }
   const select = el('select');
@@ -140,9 +197,11 @@ function renderSnipperRules() {
   root.append(header);
   rules.forEach((rule, index) => {
     const row = el('div', null, 'snipper-row');
+    row.rule = rule;
     const conditions = el('div', null, 'snipper-conditions');
     const move = target => {
       if (target < 0 || target >= rules.length) return;
+      snipperChanged();
       rules.splice(target, 0, ...rules.splice(index, 1));
       renderSnipperRules();
     };
@@ -154,13 +213,14 @@ function renderSnipperRules() {
       event.preventDefault();
       const from = event.dataTransfer.getData('application/x-snipper');
       if (from && rules[Number(from)]) {
+        snipperChanged();
         rules.splice(index, 0, ...rules.splice(Number(from), 1));
         renderSnipperRules();
       }
     };
     controls.append(snipperButton('↑','Move rule up', () => move(index-1)),
       snipperButton('↓','Move rule down', () => move(index+1)),
-      snipperButton('×','Delete rule', () => { rules.splice(index,1); renderSnipperRules(); }));
+      snipperButton('×','Delete rule', () => { rules.splice(index,1); snipperChanged(null,true); renderSnipperRules(); }));
 
     const items = rule.conditions;
     [...items, null].forEach((item, i) => {
@@ -193,7 +253,7 @@ function renderSnipperRules() {
       conditions.append(pair);
     });
     conditions.append(controls);
-    row.append(snipperField('checkbox', rule.on, 'Enabled', v => rule.on = v), conditions,
+    row.append(activation(rule,'Enabled'), conditions,
       snipperField('number', rule.days, 'Days', v => rule.days = v),
       snipperField('number', rule.maxRate, 'Max rent/d', v => rule.maxRate = v));
     root.append(row);
@@ -220,10 +280,34 @@ function snipperHistory(rows) {
   root.append(table);
 }
 
+function showSnipperPreview(result) {
+  const root = $('snipper-preview');
+  root.replaceChildren();
+  const count = result.count;
+  root.append(el('strong',count ? count + (count===1?' currently available fleet matches':' currently available fleets match') + ' your rules.'
+    : 'No currently available fleets match your rules.',count?'warning':''));
+  root.append(el('small',result.scanned+' available fleets checked · '+(result.cached?'Cached snapshot':'Snapshot')+
+    ' at '+new Date(result.at).toLocaleTimeString()+' · All matching rules shown, including disabled ones. Only the first enabled match can rent.'));
+  if (!count) return;
+  const table = el('table');
+  const header = el('tr');
+  for (const title of ['Fleet','Rule','Value/d','Rent/d','Days','Total rent']) header.append(el('th',title));
+  table.append(header);
+  for (const match of result.matches) {
+    const row = el('tr');
+    row.title = match.contract;
+    for (const cell of [match.name,match.rule,n(match.value),n(match.rate),match.days,n(match.total)]) row.append(el('td',cell));
+    table.append(row);
+  }
+  root.append(table);
+}
+
 async function editSnipper(save) {
   const generation = ++snipperRequest;
   $('snipper-save').disabled = $('snipper-form').disabled = true;
-  $('snipper-result').textContent = save ? 'Saving…' : 'Loading…';
+  const checking = save && !(snipperCheckedUntil > Date.now() || snipperDisableOnly);
+  $('snipper-result').className = '';
+  $('snipper-result').textContent = checking ? 'Checking market…' : save ? 'Saving…' : 'Loading…';
   try {
     let result;
     if (save) {
@@ -232,10 +316,26 @@ async function editSnipper(save) {
       config.maxRentals = $('snipper-limit').valueAsNumber;
       config.crew = $('snipper-crew').checked;
       config.sender = $('snipper-max').checked;
+      if (checking) {
+        const preview = await snipperApi.checkSnipper(snipperData.profile,config);
+        if (generation !== snipperRequest) return;
+        snipperCheckedUntil = preview.expires;
+        showSnipperPreview(preview);
+        $('snipper-result').textContent = 'Check complete. Select On for the rules you want to activate, then save.';
+        renderValuation();
+        renderSnipperRules();
+        updateSnipperAction();
+        return;
+      }
       result = await snipperApi.saveSnipper(snipperData.profile,config);
     } else result = await snipperApi.loadSnipper();
     if (generation !== snipperRequest) return;
     snipperData = result;
+    snipperCheckedUntil = 0;
+    snipperDisableOnly = snipperDirty = false;
+    snipperOriginal = new Set([...result.config.valuations,...result.config.rules].filter(r=>r.on));
+    if (!save) $('snipper-preview').replaceChildren();
+    updateSnipperAction();
     $('snipper-cost').value = result.config.maxCost;
     $('snipper-limit').value = result.config.maxRentals;
     $('snipper-crew').checked = result.config.crew;
@@ -246,6 +346,13 @@ async function editSnipper(save) {
     renderSnipperRules();
     snipperHistory(result.attempts);
   } catch (error) {
+    if (generation !== snipperRequest) return;
+    if (snipperData) {
+      snipperChanged();
+      renderValuation();
+      renderSnipperRules();
+    }
+    $('snipper-result').className = 'warning';
     $('snipper-result').textContent = error.message;
   } finally {
     if (generation === snipperRequest) $('snipper-save').disabled = $('snipper-form').disabled = !snipperData;
@@ -257,16 +364,34 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!snipperData) void editSnipper(false);
   };
   const unsaved = () => { $('snipper-result').textContent = 'Unsaved changes · saved rules remain active'; };
-  $('snipper-form').addEventListener('input',unsaved);
+  $('snipper-form').addEventListener('input',event=>{
+    unsaved();
+    if (event.target.hasAttribute('data-activation')) return;
+    const rule = event.target.closest('.snipper-row,.snipper-valuation-row')?.rule;
+    snipperChanged(rule);
+    if (rule?.ships) renderSnipperRules();
+  },true);
   $('snipper-rules').addEventListener('drop',unsaved);
   $('snipper-form').addEventListener('click', e => { if (e.target.closest('button')) unsaved(); });
+  $('snipper-add-valuation').onclick = () => {
+    snipperChanged();
+    snipperData.config.valuations.push({on:false,days:24,ships:[],minimum:null});
+    renderValuation();
+  };
   $('snipper-add').onclick = () => {
+    snipperChanged();
     snipperData.config.rules.push({ on:false, days:24, conditions:[], maxRate:null });
     renderSnipperRules();
   };
   $('snipper-save').onclick = () => void editSnipper(true);
   setInterval(async () => {
     if ($('snipper-panel').hidden || !snipperData) return;
+    if (snipperCheckedUntil && Date.now() >= snipperCheckedUntil && !$('snipper-form').disabled) {
+      snipperChanged();
+      renderValuation();
+      renderSnipperRules();
+      $('snipper-result').textContent = 'Market check expired. Check again before enabling rules.';
+    }
     const result = await snipperApi.snipperStatus().catch(() => null);
     if (result && result.profile === snipperData?.profile) {
       $('snipper-status').textContent = result.message;

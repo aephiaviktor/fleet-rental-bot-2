@@ -108,20 +108,30 @@
 #snipper-form input[type=number]{min-width:calc(3ch + 1.4rem)}
 #snipper-form input[type=text]{min-width:16ch}
 #snipper-form select{white-space:nowrap}
-#snipper-valuation{display:flex;align-items:end;gap:10px;overflow-x:auto;padding:10px 0}
-#snipper-valuation>*{flex:none}
-#snipper-valuation label{display:grid;grid-template-columns:max-content;gap:6px}
-#snipper-valuation input[type=number],.snipper-row>input[type=number]{justify-self:stretch}
-#snipper-valuation label:first-child{justify-items:center}
-#snipper-valuation input[type=checkbox]{margin:11px 0}
-#snipper-valuation span,.snipper-heading{font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap}
-#snipper-valuation-note:empty{display:none}
+.snipper-valuation-row{display:flex;align-items:end;gap:10px;overflow-x:auto;padding:10px 0}
+.snipper-valuation-row>*{flex:none}
+.snipper-valuation-row label{display:grid;grid-template-columns:max-content;gap:6px}
+.snipper-valuation-row input[type=number],.snipper-row>input[type=number]{justify-self:stretch}
+.snipper-valuation-row label:first-of-type{justify-items:center}
+.snipper-valuation-row input[type=checkbox]{margin:11px 0}
+.snipper-valuation-row span,.snipper-heading{font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap}
+
 #snipper-rules{display:grid;grid-template-columns:repeat(4,max-content);column-gap:12px;margin-bottom:12px;overflow-x:auto}
 .snipper-row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}
 .snipper-row:hover{background:var(--soft)}
 .snipper-conditions{flex-wrap:nowrap}
 .snipper-controls{cursor:grab}
 .snipper-controls button{padding:6px 9px}
-#snipper-valuation button{min-height:36px}
+.snipper-valuation-row button{min-height:36px}
 #snipper-history{overflow:auto}
 #snipper-history table{width:100%}
+
+.snipper-valuation-row{border-bottom:1px solid var(--border)}
+#snipper-add-valuation{margin-top:10px}
+#snipper-preview{overflow:auto;max-height:32vh}
+#snipper-preview strong{display:block;color:var(--ok);margin:6px 0}
+#snipper-preview .warning,#snipper-result.warning{color:var(--danger)}
+#snipper-preview small{display:block;color:var(--muted);margin:6px 0}
+#snipper-preview table{width:100%;border-collapse:collapse;white-space:nowrap}
+#snipper-preview :is(th,td){padding:6px 10px;text-align:right;border-bottom:1px solid var(--border)}
+#snipper-preview :is(th,td):nth-child(-n+2){text-align:left}

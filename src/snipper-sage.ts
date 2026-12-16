@@ -19,7 +19,22 @@ const publicKey = getAddressDecoder();
 const accountTag = (name: string) => createHash('sha256').update('account:' + name).digest().subarray(0, 8);
 const readName = (data: Uint8Array) => Buffer.from(data).toString('utf8').replace(/\0/g, '').trim();
 
-export async function shipCatalog(rpcUrl: string) {
+export function cacheShipCatalog(load: (rpcUrl:string)=>Promise<Map<string,string>>, now=Date.now) {
+  let cached: {url:string; at:number; data:Promise<Map<string,string>>} | undefined;
+  return (url:string) => {
+    const at = now();
+    if (!cached || cached.url !== url || at-cached.at >= 86400000) {
+      const data = load(url);
+      cached = { url, at, data };
+      data.catch(()=>{ if (cached?.data === data) cached = undefined; });
+    }
+    return cached.data;
+  };
+}
+
+export const shipCatalog = cacheShipCatalog(loadShipCatalog);
+
+async function loadShipCatalog(rpcUrl: string) {
   const game = address(rentalSdk().getAddresses().gameId);
   const rows = await createSolanaRpc(rpcUrl).getProgramAccounts(sage, {
     commitment: 'confirmed', encoding: 'base64', dataSlice: { offset: 0, length: 137 },
@@ -64,18 +79,29 @@ export async function inspectFleet(rpcUrl: string, contract: Contract, faction: 
   catalog: Map<string,string> | undefined, slot: number, ata: Address) {
   const fleet = contract.data.fleet;
   const keys = [fleet, ata];
-  if (catalog) {
-    const [roster] = await getProgramDerivedAddress({ programAddress: sage,
-      seeds: [Buffer.from('FleetShips'), getAddressEncoder().encode(fleet)] });
-    keys.push(roster);
-  }
+  if (catalog) keys.push(await rosterAddress(fleet));
   const { context, value: [account, balance, roster] } = await createSolanaRpc(rpcUrl).getMultipleAccounts(keys,
     { commitment: 'confirmed', encoding: 'base64', minContextSlot: BigInt(slot) }).send();
-  if (account?.owner !== sage) return;
+  const result = readFleet(contract, faction, account, roster, keys[2], catalog);
+  if (result) return { ...result, funding: { slot: context.slot, account: balance } };
+}
+
+export async function rosterAddress(fleet: Address) {
+  const [roster] = await getProgramDerivedAddress({ programAddress: sage,
+    seeds: [Buffer.from('FleetShips'), getAddressEncoder().encode(fleet)] });
+  return roster;
+}
+type FleetAccount = {owner:string; data:readonly [string,string]} | null;
+
+export function readFleet(contract: Contract, faction: number, account: FleetAccount, roster: FleetAccount,
+  rosterKey: Address, catalog: Map<string,string> | undefined) {
+  const fleet = contract.data.fleet;
+  if (account?.owner !== sage) throw new Error('Missing fleet');
   const bytes = Buffer.from(account.data[0], 'base64');
-  if (!bytes.subarray(0,8).equals(accountTag('Fleet'))) return;
+  if (!bytes.subarray(0,8).equals(accountTag('Fleet'))) throw new Error('Invalid fleet');
   const data = codama.getFleetDecoder().decode(bytes.subarray(8));
-  if (data.faction !== faction || data.gameId !== contract.data.gameId || data.ownerProfile !== contract.data.ownerProfile) return;
+  if (data.faction !== faction) return;
+  if (data.gameId !== contract.data.gameId || data.ownerProfile !== contract.data.ownerProfile) throw new Error('Fleet mismatch');
   const { movementStats: movement, cargoStats: cargo, miscStats: misc } = data.stats;
   const metrics: Metrics = {
     minShips: data.shipCounts.total, crew: misc.rentedCrew > 0,
@@ -86,10 +112,10 @@ export async function inspectFleet(rpcUrl: string, contract: Contract, faction: 
     minSdu: misc.sduPerScan, maxScan: misc.scanCoolDown,
   };
   if (catalog) {
-    if (roster?.owner !== sage || data.fleetShips !== keys[2]) throw new Error('Invalid ship roster');
+    if (roster?.owner !== sage || data.fleetShips !== rosterKey) throw new Error('Invalid ship roster');
     metrics.ships = decodeRoster(Buffer.from(roster.data[0], 'base64'), fleet, catalog, metrics.minShips);
   }
-  return { metrics, funding: { slot: context.slot, account: balance }, name: readName(Buffer.from(data.fleetLabel)) || fleet };
+  return { metrics, name: readName(Buffer.from(data.fleetLabel)) || fleet };
 }
 
 // Mirrors SDK 6.1 acceptRental for an empty contract. Reuse the already decoded fleet

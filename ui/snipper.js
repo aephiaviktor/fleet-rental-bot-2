@@ -33,6 +33,81 @@ function snipperField(type, value, label, update) {
   return control;
 }
 
+function shipSelect(value, excluded, update) {
+  const select = el('select');
+  select.setAttribute('aria-label', 'Ship');
+  select.add(new Option('Select ship', ''));
+  let group;
+  for (const ship of snipperData.ships) {
+    if (excluded.has(ship.name)) continue;
+    if (group?.label !== ship.size) {
+      group = el('optgroup');
+      group.label = ship.size;
+      select.append(group);
+    }
+    group.append(new Option(ship.name, ship.name));
+  }
+  // Keep conflicts visible until the user resolves them. Never silently change saved rules.
+  if (value && excluded.has(value)) select.add(new Option(value + ' · already valued',value));
+  select.value = value ?? '';
+  select.onchange = () => update(select.value);
+  return select;
+}
+
+function renderValuation() {
+  const root = $('snipper-valuation');
+  root.replaceChildren();
+  const valuation = snipperData.config.valuation;
+  const entries = valuation.ships;
+  function column(title, control) {
+    const label = el('label');
+    label.append(el('span',title), control);
+    root.append(label);
+  }
+  const enabled = snipperField('checkbox',valuation.on,'Enable Fleet Valuation',on => {
+    valuation.on = on;
+    renderSnipperRules();
+  });
+  const ready = () => entries.length && entries.every(item => item.name && item.maxRate > 0)
+    && valuation.minimum > 0 && Number.isInteger(valuation.days) && valuation.days > 0;
+  function check() {
+    enabled.disabled = !valuation.on && !ready();
+    $('snipper-valuation-note').textContent = ready() ? '' :
+      'Enter days, at least one ship with Max rent/d and a positive Min fleet value/d to enable this rule.';
+  }
+  column('On',enabled);
+  column('Days',snipperField('number',valuation.days,'Valuation days',v => { valuation.days=v; check(); }));
+  entries.forEach((item,index) => {
+    const otherShips = new Set(entries.filter(other => other !== item).map(other => other.name));
+    column('Ship',shipSelect(item.name,otherShips,name => {
+      item.name = name;
+      renderValuation();
+      renderSnipperRules();
+    }));
+    column('Max rent/d',snipperField('number',item.maxRate,'Max rent/d per ship',v => { item.maxRate=v; check(); }));
+    root.append(snipperButton('×','Remove ' + (item.name || 'ship'),() => {
+      entries.splice(index,1);
+      if (!entries.length) valuation.on = false;
+      renderValuation();
+      renderSnipperRules();
+    }));
+  });
+  const add = snipperButton('+ Add Ship','Add ship valuation',() => {
+    entries.push({name:'', maxRate:null});
+    renderValuation();
+  });
+  add.disabled = entries.length >= snipperData.ships.length;
+  root.append(add);
+  const minimum = snipperField('number',valuation.minimum,'Min fleet value/d',v => {
+    valuation.minimum = Number.isFinite(v) ? v : null;
+    check();
+  });
+  minimum.required = true;
+  minimum.min = '0.00000001';
+  column('Min fleet value/d',minimum);
+  check();
+}
+
 function conditionValue(condition) {
   const { key, value } = condition;
   const label = snipperData.labels[key];
@@ -42,23 +117,15 @@ function conditionValue(condition) {
     input.placeholder = owner ? 'Owner wallet' : 'Value';
     return input;
   }
+  if (key !== 'crew') {
+    const valuation = snipperData.config.valuation;
+    const excluded = new Set(valuation.on ? valuation.ships.map(s => s.name) : []);
+    return shipSelect(value, excluded, next => condition.value = next);
+  }
   const select = el('select');
   select.setAttribute('aria-label', label);
-  if (key === 'crew') {
-    select.add(new Option('Yes', 'Yes'));
-    select.add(new Option('No', 'No'));
-  } else {
-    select.add(new Option('Select ship', ''));
-    let group;
-    for (const ship of snipperData.ships) {
-      if (group?.label !== ship.size) {
-        group = el('optgroup');
-        group.label = ship.size;
-        select.append(group);
-      }
-      group.append(new Option(ship.name, ship.name));
-    }
-  }
+  select.add(new Option('Yes', 'Yes'));
+  select.add(new Option('No', 'No'));
   select.value = value ?? '';
   select.onchange = () => condition.value = select.value;
   return select;
@@ -102,10 +169,10 @@ function renderSnipperRules() {
       field.setAttribute('aria-label', 'Condition ' + (i+1));
       field.add(new Option(item ? 'Remove' : '+ Condition', ''));
       for (const [key,label] of Object.entries(snipperData.labels)) {
-        const option = new Option(label, key);
-        if (key === 'minQty' || key === 'maxQty') {
-          option.disabled = items.slice(0,i).reverse().find(c => c.key === 'ship' || c.key === 'exclude')?.key !== 'ship';
-        }
+        // Existing quantity constraints remain editable until explicitly removed.
+        const legacy = key === 'minQty' || key === 'maxQty';
+        if (legacy && item?.key !== key) continue;
+        const option = new Option(legacy ? label + ' (legacy)' : label, key);
         field.add(option);
       }
       field.value = item?.key || '';
@@ -118,7 +185,7 @@ function renderSnipperRules() {
           }
         }
         if (!key) items.splice(i,1);
-        else items[i] = { key, value: key === 'crew' ? 'Yes' : key === 'minQty' ? 1 : null };
+        else items[i] = { key, value: key === 'crew' ? 'Yes' : null };
         renderSnipperRules();
       };
       pair.append(field);
@@ -175,6 +242,7 @@ async function editSnipper(save) {
     $('snipper-max').checked = result.config.sender;
     $('snipper-status').textContent = result.message;
     $('snipper-result').textContent = save ? 'Saved' : '';
+    renderValuation();
     renderSnipperRules();
     snipperHistory(result.attempts);
   } catch (error) {

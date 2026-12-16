@@ -103,17 +103,25 @@
 .snipper-options,.snipper-conditions{flex-wrap:wrap}
 .snipper-options{gap:16px;margin:12px 0 20px}
 .snipper-options label{display:flex;align-items:center;gap:8px;color:var(--muted)}
-.snipper-options input[type=number]{width:118px}
-#snipper-limit{max-width:65px}
-#snipper-rules{min-width:660px;margin-bottom:12px}
-.snipper-row{display:grid;grid-template-columns:32px minmax(0,1fr) 64px 114px;align-items:center;gap:10px;padding:10px 6px;border-bottom:1px solid var(--border)}
+#snipper-form h3{margin:18px 0 6px;font-size:15px}
+#snipper-form :is(input,select){width:auto;field-sizing:content;flex:none}
+#snipper-form input[type=number]{min-width:calc(3ch + 1.4rem)}
+#snipper-form input[type=text]{min-width:16ch}
+#snipper-form select{white-space:nowrap}
+#snipper-valuation{display:flex;align-items:end;gap:10px;overflow-x:auto;padding:10px 0}
+#snipper-valuation>*{flex:none}
+#snipper-valuation label{display:grid;grid-template-columns:max-content;gap:6px}
+#snipper-valuation input[type=number],.snipper-row>input[type=number]{justify-self:stretch}
+#snipper-valuation label:first-child{justify-items:center}
+#snipper-valuation input[type=checkbox]{margin:11px 0}
+#snipper-valuation span,.snipper-heading{font-size:12px;font-weight:600;color:var(--muted);white-space:nowrap}
+#snipper-valuation-note:empty{display:none}
+#snipper-rules{display:grid;grid-template-columns:repeat(4,max-content);column-gap:12px;margin-bottom:12px;overflow-x:auto}
+.snipper-row{display:grid;grid-template-columns:subgrid;grid-column:1/-1;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}
 .snipper-row:hover{background:var(--soft)}
-.snipper-heading{font-size:12px;font-weight:600;color:var(--muted)}
-.snipper-row>input[type=number]{width:100%;min-width:0}
+.snipper-conditions{flex-wrap:nowrap}
 .snipper-controls{cursor:grab}
 .snipper-controls button{padding:6px 9px}
-.snipper-pair select{max-width:220px}
-.snipper-pair input[type=number]{width:100px}
-.snipper-pair input[type=text]{width:200px}
+#snipper-valuation button{min-height:36px}
 #snipper-history{overflow:auto}
 #snipper-history table{width:100%}

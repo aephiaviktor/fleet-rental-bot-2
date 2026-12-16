@@ -15,8 +15,13 @@ export const labels = {
 type Key = keyof typeof labels;
 export type Condition = { key: Key; value: string | number };
 export type Rule = { on: boolean; days: number; maxRate: number; conditions: Condition[] };
-export type Strategy = { maxCost: number; maxRentals: number; crew: boolean; sender: boolean; rules: Rule[] };
-export const defaults: Strategy = { maxCost: 250000, maxRentals: 3, crew: true, sender: true, rules: [] };
+export type Valuation = {
+  on: boolean; days: number; minimum: number | null;
+  ships: { name: string; maxRate: number }[];
+};
+export type Strategy = { valuation: Valuation; maxCost: number; maxRentals: number; crew: boolean; sender: boolean; rules: Rule[] };
+export const defaults: Strategy = { maxCost: 250000, maxRentals: 3, crew: true, sender: true, rules: [],
+  valuation: { on: false, days: 24, minimum: null, ships: [] } };
 export type Listing = {
   rate: number; owner: string; minDays: number; maxDays: number; delay: number;
 };
@@ -30,9 +35,34 @@ function number(value: unknown, min: number, integer = false): number {
   return value;
 }
 
+// Calculate in integer ATLAS base units so decimal totals match at the exact boundary.
+const units = (amount: number) => BigInt(Math.round(amount * 1e8));
+function atlas(value: number) {
+  number(value, 1e-8);
+  const raw = Number(units(value));
+  if (!Number.isSafeInteger(raw) || raw / 1e8 !== value) throw new Error('Use at most eight ATLAS decimals');
+  return value;
+}
+
+function validateValuation(input: Valuation = defaults.valuation): Valuation {
+  if (!input || typeof input.on !== 'boolean' || !Array.isArray(input.ships)) throw new Error('Invalid fleet valuation');
+  if (input.on && !input.ships.length) throw new Error('Add at least one ship to Fleet Valuation');
+  if (input.on && !(Number(input.minimum) > 0)) throw new Error('Enter Min fleet value/d');
+  const seen = new Set<string>();
+  const entries = input.ships.map(({name,maxRate}) => {
+    if (!ships.some(ship => ship.name === name)) throw new Error('Choose a ship for each valuation');
+    if (seen.has(name)) throw new Error('Only one valuation per ship is allowed');
+    seen.add(name);
+    return { name, maxRate: atlas(maxRate) };
+  });
+  return { on: input.on, days: number(input.days,1,true), ships: entries,
+    minimum: input.minimum === null ? null : atlas(input.minimum) };
+}
+
 export function validateStrategy(input: Strategy): Strategy {
   if (!input || !Array.isArray(input.rules) || typeof input.crew !== 'boolean' || typeof input.sender !== 'boolean')
     throw new Error('Invalid Snipper Strategy');
+  const valuation = validateValuation(input.valuation);
   const rules = input.rules.map(rule => {
     if (typeof rule.on !== 'boolean' || !Array.isArray(rule.conditions)) throw new Error('Invalid rule');
     const seen = new Set<Key>();
@@ -41,6 +71,8 @@ export function validateStrategy(input: Strategy): Strategy {
       if (!Object.hasOwn(labels, key)) throw new Error('Unknown condition');
       if (key === 'ship' || key === 'exclude') {
         if (!ships.some(item => item.name === value)) throw new Error('Choose a ship');
+        if (valuation.on && valuation.ships.some(s => s.name === value))
+          throw new Error(String(value) + ' is valued above. Remove it from Custom Rules before saving.');
         ship = key === 'ship';
         seen.delete('minQty');
         seen.delete('maxQty');
@@ -60,7 +92,7 @@ export function validateStrategy(input: Strategy): Strategy {
     return { on: rule.on, days: number(rule.days, 1, true), maxRate: number(rule.maxRate, 0.00000001), conditions };
   });
   return { maxCost: number(input.maxCost, 0.00000001), maxRentals: number(input.maxRentals, 1, true),
-    crew: input.crew, sender: input.sender, rules };
+    crew: input.crew, sender: input.sender, rules, valuation };
 }
 
 export function eligibleRules(config: Strategy, listing: Listing) {
@@ -78,7 +110,21 @@ export function eligibleRules(config: Strategy, listing: Listing) {
     }));
 }
 
+export function valuationEligible(config: Strategy, listing: Listing) {
+  const { on, days, minimum, ships } = config.valuation;
+  return on && minimum !== null && minimum > 0 && ships.length > 0 && listing.rate > 0
+    && days >= listing.minDays && days <= listing.maxDays && listing.rate * days <= config.maxCost;
+}
+
 export function firstMatch(config: Strategy, listing: Listing, fleet: Metrics) {
+  const valuation = config.valuation;
+  if (valuationEligible(config, listing) && fleet.ships && (!config.crew || fleet.crew)) {
+    let value = 0n;
+    for (const ship of valuation.ships) {
+      value += units(ship.maxRate) * BigInt(fleet.ships.get(ship.name) ?? 0);
+    }
+    if (value >= units(valuation.minimum!) && value >= units(listing.rate)) return valuation;
+  }
   return eligibleRules(config, listing).find(rule => {
     const override = rule.conditions.find(c => c.key === 'crew');
     if (override ? fleet.crew !== (override.value === 'Yes') : config.crew && !fleet.crew) return false;

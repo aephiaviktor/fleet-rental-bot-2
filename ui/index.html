@@ -7,6 +7,7 @@
     <button id="snipper-save" type="button" disabled>Save rules</button></div>
   <p id="snipper-status" role="status"></p>
   <fieldset id="snipper-form" disabled>
+    <h3>General Settings</h3>
     <div class="snipper-options">
       <label>Max total rent (ATLAS)<input type="number" id="snipper-cost" min="0.00000001" step="any"></label>
       <label>Max rentals / 24h<input type="number" id="snipper-limit" min="1"></label>
@@ -14,6 +15,12 @@
       <label><input id="snipper-max" type="checkbox"> Use Helius Sender Max</label>
       <small>Uses the Sender Max tip and priority fee from Fleet Reservations. When off, orders use direct RPC.</small>
     </div>
+    <h3>Fleet Valuation Rule</h3>
+    <p class="earnings-note">Each ship’s quantity counts toward the daily value at its listed maximum. Other ships add zero. Rent only if the total reaches Min fleet value/d and covers the asking rate.</p>
+    <div id="snipper-valuation"></div>
+    <p class="earnings-note" id="snipper-valuation-note"></p>
+    <h3>Custom Rules</h3>
+    <p class="earnings-note">Checked in order when Fleet Valuation does not match. All conditions in a row must match.</p>
     <div id="snipper-rules"></div>
     <button type="button" id="snipper-add">+ Add rule</button>
   </fieldset>

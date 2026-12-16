@@ -23,7 +23,7 @@ export function openStrategyStore(file: string) {
 
 export function strategyFor(db: DatabaseSync, profile: string) {
   const row = db.prepare('SELECT config FROM snipper_rules WHERE profile=?').get(profile);
-  return row ? validateStrategy(JSON.parse(String(row.config))) : defaults;
+  return row ? validateStrategy(JSON.parse(String(row.config))) : structuredClone(defaults);
 }
 
 export function saveStrategy(db: DatabaseSync, profile: string, value: Strategy) {

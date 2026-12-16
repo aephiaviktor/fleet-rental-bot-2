@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { getAddressDecoder, getAddressEncoder } from '@solana/kit';
+import { address, getProgramDerivedAddress, getAddressDecoder, getAddressEncoder } from '@solana/kit';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,9 +20,42 @@ const imp: Rule = {on:true, days:24, maxRate:3000, conditions:[{key:'ship',value
 const fleet = { crew:true, ships:new Map([['Armstrong IMP',2]]), minCargo:10000 } as Metrics;
 const strategy = {...defaults,rules:[imp, {...imp,days:2}]};
 
+const valuation = {on:true, days:12, minimum:1000, ships:[
+  {name:'Armstrong IMP',maxRate:3000}, {name:'Armstrong IMP Tap',maxRate:350}, {name:'Armstrong IMP Tip',maxRate:100},
+]};
+
+test('Valuation sums mixed fleets, checks the floor separately and accepts exact boundaries', () => {
+  const config = validateStrategy({...defaults,valuation});
+  const match = (taps:number,tips:number,rate:number) => firstMatch(config,{...listing,rate},
+    {...fleet,ships:new Map([['Armstrong IMP Tap',taps],['Armstrong IMP Tip',tips],['Opal Jet',100]])});
+  assert.equal(match(0,1,50),undefined);
+  assert.equal(match(3,0,1050)?.days,12);
+  assert.equal(match(1,7,1050)?.days,12);
+  assert.equal(match(1,7,1050.00000001),undefined);
+  assert.equal(match(0,10,5)?.days,12);
+  assert.equal(firstMatch(config,listing,{...fleet,crew:false}),undefined);
+  assert.equal(firstMatch(config,{...listing,maxDays:11},fleet),undefined);
+  assert.equal(firstMatch({...config,maxCost:35999},listing,fleet),undefined);
+  assert.equal(firstMatch(config,listing,{...fleet,ships:undefined}),undefined);
+});
+
+test('Valuation wins priority and its minimum does not restrict independent custom rules',()=>{
+  const fallback:Rule = {...imp,conditions:[{key:'minCargo',value:100}]};
+  const config = validateStrategy({...defaults,valuation,rules:[fallback]});
+  assert.equal(firstMatch(config,listing,fleet)?.days,12);
+  assert.equal(firstMatch(config,listing,{...fleet,ships:new Map()})?.days,24);
+  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,minimum:null}}),/Min fleet/);
+  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,ships:[]}}),/at least one/);
+  assert.throws(()=>validateStrategy({...config,valuation:{...valuation,ships:[...valuation.ships,valuation.ships[0]]}}),/one valuation/);
+  assert.throws(()=>validateStrategy({...strategy,valuation}),/Custom Rules/);
+  const old = JSON.parse(JSON.stringify(strategy));
+  delete old.valuation;
+  assert.deepEqual(validateStrategy(old),strategy);
+});
+
 test('Snipper defaults off, validates every daily cap and applies first matching rule', () => {
   assert.equal(DEFAULT_SETTINGS.useSStrategy,false);
-  assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[]});
+  assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[],valuation:{on:false,days:24,minimum:null,ships:[]}});
   assert.equal(firstMatch(validateStrategy(strategy),listing,fleet)?.days,24);
   assert.equal(firstMatch({...strategy,maxCost:6000},listing,fleet)?.days,2);
   assert.equal(firstMatch(strategy,{...listing,rate:3001},fleet),undefined);
@@ -115,7 +148,7 @@ import { startStrategy } from '../src/snipper.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID as program } from '../src/model.js';
 import { MAINNET_SAGE_PROGRAM as sage } from '../src/rental-sdk.js';
 
-test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet once without preflight', async t => {
+for (const mode of ['custom','valuation','both']) test('WebSocket rents once without preflight · '+mode, async t => {
   const require = createRequire(import.meta.url);
   const c = require('@sly-rentals/core/codama');
   const ws = new (require('ws').WebSocketServer)({port:0,host:'127.0.0.1'});
@@ -125,7 +158,8 @@ test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet on
   const profile = key(3);
   const db = openStrategyStore(file);
   const rule: Rule = {...imp,conditions:[{key:'minCargo',value:100}]};
-  saveStrategy(db,profile,{...strategy,rules:[rule,rule]});
+  saveStrategy(db,profile,{...strategy,valuation:mode==='custom'?defaults.valuation:valuation,
+    rules:mode==='valuation'?[]:[rule,rule]});
   const sdk = rentalSdk();
   const {privateKey, publicKey} = generateKeyPairSync('ed25519');
   const pub = publicKey.export({format:'der',type:'spki'}).subarray(-32);
@@ -141,6 +175,20 @@ test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet on
   token.writeBigUInt64LE(10000000000000n,64);
   const fleet = c.getFleetDecoder().decode(Buffer.alloc(431));
   Object.assign(fleet,{faction:1,gameId:contract.data.gameId,ownerProfile:key(12)});
+  const [rosterKey] = await getProgramDerivedAddress({programAddress:address(sage),
+    seeds:[Buffer.from('FleetShips'),getAddressEncoder().encode(contract.data.fleet)]});
+  fleet.fleetShips=rosterKey;
+  fleet.shipCounts.total=1;
+  const ship = Buffer.alloc(137);
+  createHash('sha256').update('account:Ship').digest().copy(ship,0,0,8);
+  ship.set(getAddressEncoder().encode(contract.data.gameId),9);
+  ship.set(getAddressEncoder().encode(address('GmVKV9W3qZcERxk7hjqwRDcn9Kgtz3XDi7KfFLdGqyaW')),41);
+  const roster = Buffer.alloc(94);
+  createHash('sha256').update('account:FleetShips').digest().copy(roster,0,0,8);
+  roster.set(getAddressEncoder().encode(contract.data.fleet),9);
+  roster.writeUInt32LE(1,41);
+  roster.set(getAddressEncoder().encode(key(17)),46);
+  roster.writeBigUInt64LE(1n,78);
   fleet.stats.miscStats.rentedCrew=4;
   fleet.stats.cargoStats.cargoCapacity=100;
   const bytes = Buffer.concat([createHash('sha256').update('account:Fleet').digest().subarray(0,8),c.getFleetEncoder().encode(fleet)]);
@@ -160,9 +208,13 @@ test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet on
     let value;
     switch(method){
       case 'getAccountInfo': value=accounts.get(params[0]) ?? null; break;
-      case 'getProgramAccounts': value=[{pubkey:key(11),account:listing}]; break;
+      case 'getProgramAccounts':
+        if (params[0]===sage) return Response.json({jsonrpc:'2.0',id,result:[{pubkey:key(17),account:account(sage,ship)}]});
+        value=[{pubkey:key(11),account:listing}]; break;
       case 'getLatestBlockhash': value={blockhash:empty,lastValidBlockHeight:200};break;
-      case 'getMultipleAccounts': value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)]; break;
+      case 'getMultipleAccounts': value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)];
+        if (params[0].includes(rosterKey)) value.push(account(sage,roster));
+        break;
       case 'sendTransaction': sent.push(params[1]); return Response.json({jsonrpc:'2.0',id,result:'mock'});
       default: throw Error(method);
     }
@@ -185,6 +237,7 @@ test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet on
     await until(()=>sent.length>0);
     assert.deepEqual(sent,[{encoding:'base64',skipPreflight:true,maxRetries:0}]);
     assert.equal(methods.filter(m=>m==='getMultipleAccounts').length,1);
+    assert.equal(db.prepare('SELECT days FROM snipper_attempts').get()?.days, mode==='custom'?24:12);
     assert.equal(db.prepare('SELECT status FROM snipper_attempts').get()?.status,'Pending');
   } finally { stop(); ws.close(); db.close(); rmSync(dir,{recursive:true}); }
 });
@@ -249,4 +302,29 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   assert.equal(data.config.rules[0].maxRate,3000);
   assert.equal(data.config.rules[0].conditions[0].value,'Armstrong IMP');
   assert.equal(data.config.rules[0].on,false);
+  const columns = () => $('snipper-valuation').children;
+  assert.equal(columns().at(-1)!.children[0].textContent,'Min fleet value/d');
+  assert.equal(columns().at(-1)!.children[1].value,'');
+  assert.equal(columns()[0].children[1].disabled,true);
+  columns().at(-2)!.onclick!();
+  const pick = columns()[2].children[1];
+  pick.value='Opal Jet';
+  pick.onchange!();
+  const unitRate=columns()[3].children[1];
+  unitRate.valueAsNumber=200;
+  unitRate.oninput!();
+  const minimum=columns().at(-1)!.children[1];
+  minimum.valueAsNumber=500;
+  minimum.oninput!();
+  const enable=columns()[0].children[1];
+  assert.equal(enable.disabled,false);
+  enable.checked=true;
+  enable.oninput!();
+  const options = (select:Element) => select.children.flatMap(group=>group.children?.map(x=>x.value) ?? []);
+  assert.ok(options(fields()[0].children[1]).includes('Armstrong IMP'));
+  assert.ok(!options(fields()[0].children[1]).includes('Opal Jet'));
+  assert.ok(!fields()[1].children[0].children.some(x=>x.value==='minQty'||x.value==='maxQty'));
+  columns().at(-2)!.onclick!();
+  assert.ok(!options(columns()[5].children[1]).includes('Opal Jet'));
+  assert.equal(columns().at(-1)!.children[0].textContent,'Min fleet value/d');
 });

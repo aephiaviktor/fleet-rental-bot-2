@@ -5,7 +5,7 @@ import { ATLAS_MINT, availableAtlasFromSnapshot, loadAtlasBalance, recordPending
 import { createSenderTransactionPreparer, submitPreparedToHelius } from './lcfs.js';
 import { rentalSdk } from './rental-sdk.js';
 import type { AppSettings } from './settings-store.js';
-import { eligibleRules, firstMatch, labels, type Metrics, type Strategy } from './snipper-rules.js';
+import { valuationEligible, eligibleRules, firstMatch, labels, type Metrics, type Strategy } from './snipper-rules.js';
 import { ships } from './snipper-ships.js';
 import { claim, openStrategyStore, recentAttempts, saveStrategy, strategyFor } from './snipper-store.js';
 import { contractDecoder, discriminator, empty, inspectFleet, prepareAccept, shipCatalog, type Contract, type Config } from './snipper-sage.js';
@@ -74,12 +74,12 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
   const enabled = config.rules.filter(rule => rule.on);
   async function initialize() {
     if (!settings.useSStrategy) return info('Off');
-    if (!enabled.length) return info('No enabled rules');
+    if (!config.valuation.on && !enabled.length) return info('No enabled rules');
     if (!wallet || !profile || !settings.hotWalletSecret) return info('Set a player profile and signing wallet');
     if (config.sender && !settings.heliusApiKey?.trim() && !(new URL(rpcUrl).hostname.endsWith('.helius-rpc.com') && new URL(rpcUrl).searchParams.get('api-key'))) return info('Add a Helius project key in Settings');
     const sdk = rentalSdk();
     const rpc = createSolanaRpc(rpcUrl);
-    const needsRoster = enabled.some(rule => rule.conditions.some(c => c.key === 'ship' || c.key === 'exclude'));
+    const needsRoster = config.valuation.on || enabled.some(rule => rule.conditions.some(c => c.key === 'ship' || c.key === 'exclude'));
     const [factionName, protocol, catalog, borrower, clock] = await Promise.all([
       resolveBonusFaction(profile, rpcUrl), sdk.fetchConfig(rpcUrl), needsRoster ? shipCatalog(rpcUrl) : undefined,
       sdk.deriveBorrowerState(wallet), sdk.fetchChainNowSeconds(rpcUrl),
@@ -115,13 +115,14 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
       const listing = listingAt(contract, protocol, now());
       if (!listing || !online || stopped || !allowed() || attempted.get(key) || busy.has(key)) return;
       const rules = eligibleRules(config, listing);
-      if (!rules.length) return;
+      const valuing = valuationEligible(config, listing);
+      if (!valuing && !rules.length) return;
       busy.add(key);
       const valid = () => !stopped && online && allowed() && current.get(contract.address) === record && Date.now() - received < 15000;
       try {
         // Start cold reads in parallel with classification. No contract refetch or simulation after matching.
         const [fleet, prepare] = await Promise.all([
-          inspectFleet(rpcUrl, contract, faction, catalogNeeded(rules) ? catalog : undefined, slot, ata),
+          inspectFleet(rpcUrl, contract, faction, (valuing || catalogNeeded(rules)) ? catalog : undefined, slot, ata),
           signer(),
         ]);
         if (!valid()) return;
@@ -203,13 +204,19 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
         const previousRate = record.rate;
         record.rate = listing.rate;
         const rules = eligibleRules(config, listing);
-        if (!rules.length) continue;
+        const valuing = valuationEligible(config,listing);
+        if (!valuing && !rules.length) continue;
         const before = {...listing,rate:previousRate};
         const previousRules = eligibleRules(config,before);
-        const crossed = rules.some(rule => !previousRules.includes(rule));
+        const crossed = (valuing && !valuationEligible(config,before)) || rules.some(rule => !previousRules.includes(rule));
         const efficiency = rules.some(r => r.conditions.some(c => c.key === 'minMiningValue' || c.key === 'minCargoValue'));
-        if (!crossed && !(efficiency && (!record.metrics ||
-            (!firstMatch(config,before,record.metrics) && firstMatch(config,listing,record.metrics))))) continue;
+        // Learn the roster once, then use cached metrics until the price crosses a threshold.
+        if (!crossed) {
+          if (!valuing && !efficiency) continue;
+          const metrics = record.metrics;
+          if (metrics && (!valuing || metrics.ships) &&
+              (firstMatch(config,before,metrics) || !firstMatch(config,listing,metrics))) continue;
+        }
         if (!attempted.get(opportunity(record.contract))) void discount(record, previousRate).catch(() => {
           if (!stopped) info('Could not read discounted listing');
         });

@@ -296,7 +296,7 @@ test('repeat clicks toggle each column picker and strategy and earnings close bo
   assert.match(html, /id="reservation-columns" class="nav-columns"[^>]*hidden/);
   assert.match(html, /id="history-columns" class="nav-columns" hidden/);
   assert.match(html, /id="earnings-panel"[^>]* hidden/);
-  const ids = ['open-reservations', 'open-history', 'open-earnings', 'open-bonus', 'reservations-panel', 'history-panel', 'earnings-panel', 'bonus-panel', 'reservation-columns', 'history-columns'];
+  const ids = ['open-reservations', 'open-history', 'open-earnings', 'open-bonus', 'open-snipper', 'snipper-panel', 'reservations-panel', 'history-panel', 'earnings-panel', 'bonus-panel', 'reservation-columns', 'history-columns'];
   const elements = new Map(ids.map(id => [id, { hidden: true, classList: { toggle() {} } }]));
   const source = renderer.slice(renderer.indexOf('const mainPanels ='), renderer.indexOf('async function showRentalHistory'));
   const select = runInNewContext(`${source}\nselectMainPanel;`, { $: (id: string) => elements.get(id) });
@@ -313,6 +313,9 @@ test('repeat clicks toggle each column picker and strategy and earnings close bo
   select('open-bonus');
   assert.equal(elements.get('bonus-panel')!.hidden, false);
   assert.equal(elements.get('history-columns')!.hidden, true);
+  select('open-snipper');
+  assert.equal(elements.get('snipper-panel')!.hidden, false);
+  assert.equal(elements.get('bonus-panel')!.hidden, true);
   select('open-earnings');
   assert.equal(elements.get('earnings-panel')!.hidden, false);
   for (const id of ['reservation-columns', 'history-columns', 'history-panel', 'reservations-panel', 'bonus-panel']) {

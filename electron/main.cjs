@@ -707,7 +707,7 @@ function createWindow() {
   mainWindow.removeMenu();
   void mainWindow.loadFile(path.join(__dirname, '..', 'ui', 'index.html'));
   mainWindow.webContents.once('did-finish-load', () => { void confirmUpdateReadiness(); });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.on('closed', () => { stopSnipper(); mainWindow = null; });
   refreshBonusStrategy();
 }
 
@@ -778,6 +778,53 @@ ipcMain.handle('watchlist:save', async (_event, document) => {
   refreshBonusStrategy();
   return { ok: true };
 });
+
+let stopStrategy = null;
+let strategyGeneration = 0;
+let snipperMessage = 'Off';
+
+function stopSnipper() {
+  strategyGeneration++;
+  stopStrategy?.();
+  stopStrategy = null;
+  snipperMessage = 'Off';
+}
+
+function refreshSnipper() {
+  stopSnipper();
+  const generation = strategyGeneration;
+  void (async () => {
+    const settings = await loadRuntimeSettings();
+    if (!settings.useSStrategy || !mainWindow || generation !== strategyGeneration) return;
+    const [{ startStrategy }, { isFreshValidAephiaAccess }] = await Promise.all([
+      domainModule('snipper'), domainModule('aephia-access'),
+    ]);
+    if (generation !== strategyGeneration) return;
+    snipperMessage = 'Preparing';
+    stopStrategy = startStrategy(sharedDatabasePath(), settings,
+      () => generation === strategyGeneration && isFreshValidAephiaAccess(aephiaAccessState)
+        && aephiaAccessState.tokenKey === aephiaTokenKey(settings.aephiaApiKey),
+      message => { snipperMessage = message; });
+  })().catch(() => { if (generation === strategyGeneration) snipperMessage = 'Could not load strategy'; });
+}
+
+for (const action of ['load', 'save', 'status']) {
+  ipcMain.handle('snipper:' + action, async (event, profile, config) => {
+    requireTrustedUpdaterRenderer(event);
+    if (action === 'status') {
+      if (!stopStrategy || aephiaAccessState?.status !== 'valid') return null;
+      return { ...stopStrategy.status(), message: snipperMessage };
+    }
+    await requireAephiaAccess();
+    const { preferences } = await domainModule('snipper');
+    const settings = await loadRuntimeSettings();
+    if (!settings.useSStrategy || !settings.playerProfile) throw new Error('Enable Use S Strategy and select a profile');
+    if (action === 'save' && (profile !== settings.playerProfile || !config)) throw new Error('Reload rules for this profile');
+    const result = preferences(sharedDatabasePath(), settings.playerProfile, action === 'save' ? config : undefined);
+    if (action === 'save') refreshSnipper();
+    return { ...result, message: snipperMessage };
+  });
+}
 
 ipcMain.handle('bonus:load', async event => {
   await requireAephiaAccess();
@@ -880,6 +927,7 @@ ipcMain.handle('settings:load', async () => {
   const [{ getRpcRequestsPerSecond }, settings] = await Promise.all([
     domainModule('fleet-database'), loadSettingsWithSecrets(),
   ]);
+  if (settings.useSStrategy && !stopStrategy) refreshSnipper();
   return {
     ...settings,
     useRpcLimiter: false,
@@ -913,10 +961,12 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   if (replacementWallet) replacements.hotWalletSecret = replacementWallet;
   const nextSettings = validateSettings({ ...current, ...settings, aephiaApiKey: '',
     walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress });
+  stopSnipper();
   if (Object.keys(replacements).length) await writeSecureValues(replacements);
   await saveSettings(settingsPath(), nextSettings);
   setRpcRequestsPerSecond(sharedDatabasePath(), nextSettings.rpcRequestsPerSecond);
   refreshBonusStrategy();
+  refreshSnipper();
   const next = { ...current, ...replacements, aephiaApiKey: replacementKey || current.aephiaApiKey, hotWalletSecret: nextWallet };
   return { ok: true, hotWalletAddress: hotWalletAddress(next), secureSettingsStatus: secureSettingsStatus(next) };
 });
@@ -925,6 +975,7 @@ ipcMain.handle('settings:remove-hot-wallet', async () => {
   await requireAephiaAccess();
   const { saveSettings } = await domainModule('settings-store');
   const current = await loadSettingsWithSecrets();
+  stopSnipper();
   await saveSettings(settingsPath(), { ...current, aephiaApiKey: '', walletAddress: '' });
   await writeSecureValues({ hotWalletSecret: '' });
   refreshBonusStrategy();

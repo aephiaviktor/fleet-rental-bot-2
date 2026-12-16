@@ -95,3 +95,25 @@
 
 .bonus-demand-result { padding: .25rem .5rem; }
 #bonus-demand-dialog { max-width: calc(100vw - 2rem); max-height: 90vh; }
+
+#open-snipper[hidden],#snipper-panel[hidden]{display:none!important}
+#snipper-form{border:0;margin:0;padding:0;min-width:0;overflow:auto}
+#snipper-status{color:var(--accent)}
+.snipper-options,.snipper-conditions,.snipper-controls,.snipper-pair{display:flex;align-items:center;gap:6px}
+.snipper-options,.snipper-conditions{flex-wrap:wrap}
+.snipper-options{gap:16px;margin:12px 0 20px}
+.snipper-options label{display:flex;align-items:center;gap:8px;color:var(--muted)}
+.snipper-options input[type=number]{width:118px}
+#snipper-limit{max-width:65px}
+#snipper-rules{min-width:660px;margin-bottom:12px}
+.snipper-row{display:grid;grid-template-columns:32px minmax(0,1fr) 64px 114px;align-items:center;gap:10px;padding:10px 6px;border-bottom:1px solid var(--border)}
+.snipper-row:hover{background:var(--soft)}
+.snipper-heading{font-size:12px;font-weight:600;color:var(--muted)}
+.snipper-row>input[type=number]{width:100%;min-width:0}
+.snipper-controls{cursor:grab}
+.snipper-controls button{padding:6px 9px}
+.snipper-pair select{max-width:220px}
+.snipper-pair input[type=number]{width:100px}
+.snipper-pair input[type=text]{width:200px}
+#snipper-history{overflow:auto}
+#snipper-history table{width:100%}

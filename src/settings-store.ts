@@ -22,6 +22,7 @@ export interface AppSettings extends SenderSettings {
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
   lcfsLeadTimeSeconds: number;
+  useSStrategy: boolean;
   adaptiveSenderMax: boolean;
   senderMaxTipSol: number;
   bonusSender: SenderSettings;
@@ -50,6 +51,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   rpcRequestsPerSecond: 10,
   refreshIntervalSeconds: 60,
   ...DEFAULT_BONUS_SENDER,
+  useSStrategy: false,
   adaptiveSenderMax: true,
   senderMaxTipSol: SENDER_MAX_MINIMUM_SOL,
   heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
@@ -161,6 +163,7 @@ export function validateSettings(value: unknown): AppSettings {
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
     ...fleetSender,
+    useSStrategy: candidate.useSStrategy === true,
     adaptiveSenderMax,
     senderMaxTipSol,
     lcfsLeadTimeSeconds,

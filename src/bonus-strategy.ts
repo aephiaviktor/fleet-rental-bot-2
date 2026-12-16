@@ -94,7 +94,7 @@ export async function readBonusFleet(contractAddress: string, rpcUrl: string) {
 
 type BonusFleet = Awaited<ReturnType<typeof readBonusFleet>>;
 export type BonusFaction = Exclude<PlayerFaction, 'UNALIGNED'>;
-const FACTION_IDS = { MUD: 1, ONI: 2, USTUR: 3 } as const;
+export const FACTION_IDS = { MUD: 1, ONI: 2, USTUR: 3 } as const;
 type RuntimeSettings = AppSettings & { hotWalletSecret: string; faction: BonusFaction };
 
 export async function resolveBonusFaction(playerProfile: string, rpcUrl: string): Promise<BonusFaction> {

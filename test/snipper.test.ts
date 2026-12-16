@@ -1,0 +1,252 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { getAddressDecoder, getAddressEncoder } from '@solana/kit';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { defaults, firstMatch, validateStrategy, type Metrics, type Rule } from '../src/snipper-rules.js';
+import { claim, openStrategyStore, saveStrategy, strategyFor } from '../src/snipper-store.js';
+import { DEFAULT_SETTINGS } from '../src/settings-store.js';
+import { prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
+import { ATLAS_MINT } from '../src/funding.js';
+import { createSenderTransactionPreparer } from '../src/lcfs.js';
+import { rentalSdk } from '../src/rental-sdk.js';
+import { listingAt, opportunity } from '../src/snipper.js';
+
+const key = (n: number) => getAddressDecoder().decode(Buffer.alloc(32,n));
+const listing = { owner:key(1), rate:3000, minDays:1, maxDays:24, delay:1 };
+const imp: Rule = {on:true, days:24, maxRate:3000, conditions:[{key:'ship',value:'Armstrong IMP'}, {key:'minQty',value:2}]};
+const fleet = { crew:true, ships:new Map([['Armstrong IMP',2]]), minCargo:10000 } as Metrics;
+const strategy = {...defaults,rules:[imp, {...imp,days:2}]};
+
+test('Snipper defaults off, validates every daily cap and applies first matching rule', () => {
+  assert.equal(DEFAULT_SETTINGS.useSStrategy,false);
+  assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[]});
+  assert.equal(firstMatch(validateStrategy(strategy),listing,fleet)?.days,24);
+  assert.equal(firstMatch({...strategy,maxCost:6000},listing,fleet)?.days,2);
+  assert.equal(firstMatch(strategy,{...listing,rate:3001},fleet),undefined);
+  assert.equal(firstMatch(strategy,{...listing,maxDays:1},fleet),undefined);
+  assert.equal(firstMatch(strategy,listing,{...fleet,ships:new Map([['Armstrong IMP Tap',9]])}),undefined);
+  assert.equal(firstMatch(strategy,listing,{...fleet,crew:false}),undefined);
+  const override = validateStrategy({...strategy,rules:[{...imp,conditions:[...imp.conditions,{key:'crew',value:'No'}]}]});
+  assert.equal(firstMatch(override,listing,{...fleet,crew:false})?.days,24);
+  assert.equal(firstMatch(override,listing,fleet),undefined);
+  assert.throws(()=>validateStrategy({...strategy,rules:[{...imp,maxRate:0}]}));
+  assert.throws(()=>validateStrategy({...strategy,rules:[{...imp,conditions:[{key:'minQty',value:1}]}]}));
+});
+
+test('Single claim across instances, rolling per-profile quota and restart recovery', () => {
+  const dir = mkdtempSync(join(tmpdir(),'snipper-test-'));
+  const file = join(dir,'shared.db');
+  const db = openStrategyStore(file), second = openStrategyStore(file);
+  const entry = (n: number) => ({profile:'one',wallet:'wallet',signature:'sig'+n,opportunity:'listing'+n,
+    fleet:'test',days:1,rate:1,elapsed:1,height:10n});
+  try {
+    saveStrategy(db,'one',strategy);
+    assert.deepEqual(strategyFor(second,'one'),strategy);
+    assert.deepEqual(strategyFor(second,'two'),defaults);
+    assert.ok(claim(db,entry(1),3,0));
+    assert.equal(claim(second,{...entry(1),signature:'other'},3,1),false);
+    assert.ok(claim(second,entry(2),3,2));
+    assert.ok(claim(db,entry(3),3,3));
+    assert.equal(claim(second,entry(4),3,86400001),false);
+    db.prepare("UPDATE snipper_attempts SET status='Rented' WHERE signature='sig1'").run();
+    assert.equal(claim(second,entry(4),3,86399999),false);
+    assert.ok(claim(second,entry(4),3,86400001));
+    assert.ok(claim(db,{...entry(5),profile:'two'},3,4));
+    db.prepare("UPDATE snipper_attempts SET status='Failed' WHERE signature='sig2'").run();
+    assert.ok(claim(second,entry(6),3,86400002));
+  } finally { db.close(); second.close(); rmSync(dir,{recursive:true}); }
+});
+
+test('FleetShips quantities must agree with the fleet and use known SAGE addresses',()=>{
+  const roster = Buffer.alloc(94);
+  createHash('sha256').update('account:FleetShips').digest().copy(roster,0,0,8);
+  roster.set(getAddressEncoder().encode(key(1)),9);
+  roster.writeUInt32LE(1,41);
+  roster.set(getAddressEncoder().encode(key(2)),46);
+  roster.writeBigUInt64LE(2n,78);
+  const catalog = new Map([[String(key(2)),'Armstrong IMP']]);
+  assert.deepEqual(decodeRoster(roster,key(1),catalog,2),fleet.ships);
+  assert.throws(()=>decodeRoster(roster,key(1),catalog,1));
+  assert.throws(()=>decodeRoster(roster,key(1),new Map(),2));
+});
+
+const protocol = {data:{atlasMint:ATLAS_MINT,slyvault:key(7),stardustToAtlas:100000000n}} as unknown as Config;
+const contract = {address:key(6),data:{gameId:rentalSdk().getAddresses().gameId,fleet:key(5),thread:key(4),
+  activeRental:empty,queuedRental:empty,toClose:false,createdAt:1n,staleSince:0n,rate:300000000000n,
+  durationMinSeconds:86400n,durationMaxSeconds:2073600n,cancelDelayMin:86400n, owner:key(1)}} as unknown as Contract;
+
+test('Only open listings qualify and one opportunity survives changed prices',()=>{
+  assert.deepEqual(listingAt(contract,protocol,5),listing);
+  assert.equal(listingAt({...contract,data:{...contract.data,activeRental:key(8)}},protocol,5),null);
+  assert.equal(listingAt({...contract,data:{...contract.data,queuedRental:key(8)}},protocol,5),null);
+  assert.equal(opportunity(contract),opportunity({...contract,data:{...contract.data,rate:2n}}));
+  assert.notEqual(opportunity(contract),opportunity({...contract,data:{...contract.data,staleSince:2n}}));
+});
+
+test('Offline Sender Max accept rental fits one packet even with borrower initialization',async t=>{
+  const {privateKey, publicKey} = generateKeyPairSync('ed25519');
+  const pub = publicKey.export({format:'der',type:'spki'}).subarray(-32);
+  const wallet = getAddressDecoder().decode(pub);
+  const secret = JSON.stringify([...privateKey.export({format:'der',type:'pkcs8'}).subarray(-32), ...pub]);
+  const mock = t.mock.method(globalThis,'fetch',async (_url: string, init: RequestInit)=>{
+    const payload = JSON.parse(String(init.body)) as {method:string;id:string};
+    assert.equal(payload.method,'getLatestBlockhash');
+    return Response.json({jsonrpc:'2.0',id:payload.id,result:{context:{slot:1},value:{blockhash:empty,lastValidBlockHeight:180}}});
+  });
+  const accept = await prepareAccept(wallet,key(3),1,protocol);
+  const sign = await createSenderTransactionPreparer({...DEFAULT_SETTINGS,rpcUrl:'https://test.invalid',heliusApiKey:'test',
+    walletAddress:wallet,heliusSenderTipSol:0.001},secret);
+  for (const initialize of [true,false]) {
+    const instructions = await accept(contract,24,initialize);
+    const signed = await sign(instructions);
+    const size = Buffer.from(signed.wire,'base64').length;
+    assert.ok(size <= 1232, String(size));
+  }
+  assert.equal(mock.mock.callCount(),1);
+});
+
+import { createRequire } from 'node:module';
+import { once } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { startStrategy } from '../src/snipper.js';
+import { NEXT_GEN_SRSLY_PROGRAM_ID as program } from '../src/model.js';
+import { MAINNET_SAGE_PROGRAM as sage } from '../src/rental-sdk.js';
+
+test('Local WebSocket and mock RPC ignore baseline, rent a new matching fleet once without preflight', async t => {
+  const require = createRequire(import.meta.url);
+  const c = require('@sly-rentals/core/codama');
+  const ws = new (require('ws').WebSocketServer)({port:0,host:'127.0.0.1'});
+  await once(ws,'listening');
+  const dir = mkdtempSync(join(tmpdir(),'snipper-loop-'));
+  const file = join(dir,'test.db');
+  const profile = key(3);
+  const db = openStrategyStore(file);
+  const rule: Rule = {...imp,conditions:[{key:'minCargo',value:100}]};
+  saveStrategy(db,profile,{...strategy,rules:[rule,rule]});
+  const sdk = rentalSdk();
+  const {privateKey, publicKey} = generateKeyPairSync('ed25519');
+  const pub = publicKey.export({format:'der',type:'spki'}).subarray(-32);
+  const wallet = getAddressDecoder().decode(pub);
+  const secret = JSON.stringify([...privateKey.export({format:'der',type:'pkcs8'}).subarray(-32), ...pub]);
+  const faction = Buffer.concat([Buffer.from([14,149,119,243,145,240,79,227,0]),Buffer.alloc(32,3),Buffer.from([1,0])]);
+  const clock = Buffer.alloc(40);
+  clock.writeBigInt64LE(BigInt(Math.floor(Date.now()/1000)),32);
+  const token = Buffer.alloc(165);
+  token.set(getAddressEncoder().encode(ATLAS_MINT as ReturnType<typeof key>));
+  token.set(pub,32);
+  token[108]=1;
+  token.writeBigUInt64LE(10000000000000n,64);
+  const fleet = c.getFleetDecoder().decode(Buffer.alloc(431));
+  Object.assign(fleet,{faction:1,gameId:contract.data.gameId,ownerProfile:key(12)});
+  fleet.stats.miscStats.rentedCrew=4;
+  fleet.stats.cargoStats.cargoCapacity=100;
+  const bytes = Buffer.concat([createHash('sha256').update('account:Fleet').digest().subarray(0,8),c.getFleetEncoder().encode(fleet)]);
+  const account = (owner:string,data:Uint8Array)=>({owner,data:[Buffer.from(data).toString('base64'),'base64'],lamports:1,executable:false,rentEpoch:1,space:data.length});
+  const cfg = c.getConfigStateEncoder().encode({...c.getConfigStateDecoder().decode(Buffer.alloc(255)),...protocol.data});
+  const listing = account(program,c.getContractStateEncoder().encode({...c.getContractStateDecoder().decode(Buffer.alloc(512)),
+    ...contract.data,ownerProfile:key(12)}));
+  const accounts = new Map<string,unknown>([
+    [await sdk.deriveProfileFaction(profile),account(sdk.MAINNET_ADDRESSES.profileFaction,faction)],
+    [await sdk.deriveConfig(),account(program,cfg)],['SysvarC1ock11111111111111111111111111111111',account(empty,clock)]]);
+  const methods: string[]=[];
+  const messages: string[]=[];
+  const sent: unknown[]=[];
+  t.mock.method(globalThis,'fetch',async (_url:string, init:RequestInit)=>{
+    const {method,params,id} = JSON.parse(String(init.body));
+    methods.push(method);
+    let value;
+    switch(method){
+      case 'getAccountInfo': value=accounts.get(params[0]) ?? null; break;
+      case 'getProgramAccounts': value=[{pubkey:key(11),account:listing}]; break;
+      case 'getLatestBlockhash': value={blockhash:empty,lastValidBlockHeight:200};break;
+      case 'getMultipleAccounts': value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)]; break;
+      case 'sendTransaction': sent.push(params[1]); return Response.json({jsonrpc:'2.0',id,result:'mock'});
+      default: throw Error(method);
+    }
+    return Response.json({jsonrpc:'2.0',id,result:{context:{slot:12},value}});
+  });
+  const stop = startStrategy(file,{...DEFAULT_SETTINGS,useSStrategy:true,playerProfile:profile,walletAddress:wallet,
+    hotWalletSecret:secret,heliusApiKey:'test',rpcUrl:'http://127.0.0.1:'+ws.address().port},()=>true,m=>messages.push(m));
+  try {
+    async function until(fn:()=>boolean) {
+      for(let i=0;i<200 && !fn();i++) await sleep(15);
+      assert.ok(fn(),JSON.stringify({messages,methods}));
+    }
+    await until(()=>ws.clients.size===1);
+    const socket=Array.from(ws.clients)[0] as {send:(body:string)=>void};
+    socket.send(JSON.stringify({id:1,result:123}));
+    await until(()=>messages.some(m=>m.startsWith('Connected')));
+    assert.equal(methods.includes('getMultipleAccounts'),false);
+    for(const slot of [11,12]) socket.send(JSON.stringify({method:'programNotification',params:{result:{
+      context:{slot},value:{pubkey:contract.address,account:listing}}}}));
+    await until(()=>sent.length>0);
+    assert.deepEqual(sent,[{encoding:'base64',skipPreflight:true,maxRetries:0}]);
+    assert.equal(methods.filter(m=>m==='getMultipleAccounts').length,1);
+    assert.equal(db.prepare('SELECT status FROM snipper_attempts').get()?.status,'Pending');
+  } finally { stop(); ws.close(); db.close(); rmSync(dir,{recursive:true}); }
+});
+
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { preferences } from '../src/snipper.js';
+
+test('Renderer hides the strategy by default and creates ordered ship conditions with a final daily cap', async () => {
+  class Element {
+    children: Element[] = [];
+    hidden = false;
+    disabled = false;
+    value = '';
+    checked = false;
+    valueAsNumber = 0;
+    label = '';
+    textContent = '';
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    append(...items: Element[]) { this.children.push(...items); }
+    replaceChildren() { this.children = []; }
+    add(item:Element) { this.append(item); }
+    setAttribute() {}
+    addEventListener() {}
+  }
+  const elements = new Map<string,Element>();
+  function $(id:string) {
+    if (!elements.has(id)) elements.set(id,new Element());
+    return elements.get(id)!;
+  }
+  const data = preferences(':memory:','mock');
+  const context = {
+    window:{fleetRentalBot:{loadSnipper:async()=>data}},
+    document:{addEventListener:(_name:string,fn:()=>void)=>fn()},
+    $,
+    el:(_tag:string,text:string)=>Object.assign(new Element(),{textContent:text}),
+    setInterval:()=>{}, Option:class {constructor(public text:string,public value:string){}},
+    activeNav:null,
+  };
+  runInNewContext(readFileSync('ui/snipper.js','utf8'),context);
+  runInNewContext('applySnipperSetting({})',context);
+  assert.ok($('open-snipper').hidden);
+  runInNewContext("applySnipperSetting({useSStrategy:true,playerProfile:'mock'})",context);
+  assert.equal($('open-snipper').hidden,false);
+  await runInNewContext('editSnipper(false)',context);
+  $('snipper-add').onclick!();
+  const row = () => $('snipper-rules').children[1].children;
+  const fields = () => row()[1].children;
+  const field = fields()[0].children[0];
+  field.value = 'ship';
+  field.onchange!();
+  const ship = fields()[0].children[1];
+  assert.equal(ship.children[1].label,'XXS');
+  ship.value='Armstrong IMP';
+  ship.onchange!();
+  assert.equal(fields()[1].children[0].value,'');
+  const cap=row().at(-1)!;
+  cap.valueAsNumber=3000;
+  cap.oninput!();
+  assert.equal(data.config.rules[0].maxRate,3000);
+  assert.equal(data.config.rules[0].conditions[0].value,'Armstrong IMP');
+  assert.equal(data.config.rules[0].on,false);
+});

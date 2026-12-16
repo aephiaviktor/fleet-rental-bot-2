@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { AccountRole, address, createNoopSigner, createSolanaRpc, getAddressDecoder, getAddressEncoder,
   getProgramDerivedAddress, type Address, type Instruction } from '@solana/kit';
 import type { ContractSnapshot } from '@sly-rentals/core';
-import { MAINNET_SAGE_PROGRAM, rentalSdk } from './rental-sdk.js';
+import { MAINNET_SAGE_PROGRAM, MAINNET_SAGE_GAME, rentalSdk } from './rental-sdk.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID } from './model.js';
 import { ships } from './snipper-ships.js';
 import type { Metrics } from './snipper-rules.js';
@@ -35,20 +35,24 @@ export function cacheShipCatalog(load: (rpcUrl:string)=>Promise<Map<string,strin
 export const shipCatalog = cacheShipCatalog(loadShipCatalog);
 
 async function loadShipCatalog(rpcUrl: string) {
-  const game = address(rentalSdk().getAddresses().gameId);
+  const game = address(MAINNET_SAGE_GAME);
   const rows = await createSolanaRpc(rpcUrl).getProgramAccounts(sage, {
     commitment: 'confirmed', encoding: 'base64', dataSlice: { offset: 0, length: 137 },
     filters: [{ memcmp: { offset: 0n, encoding: 'base64', bytes: accountTag('Ship').toString('base64') as import('@solana/kit').Base64EncodedBytes } }],
   }).send();
+  if (!rows.length) throw new Error('Empty SAGE ship response');
+  let gameShips = 0;
   const catalog = new Map<string,string>();
   for (const {pubkey, account} of rows) {
     const bytes = Buffer.from(account.data[0], 'base64');
     if (bytes.length < 137 || publicKey.decode(bytes.subarray(9,41)) !== game) continue;
+    gameShips++;
     const mint = publicKey.decode(bytes.subarray(41,73));
     const label = readName(bytes.subarray(73,137));
     const ship = ships.find(item => item.mint ? item.mint === mint : item.name === label);
     if (ship) catalog.set(pubkey, ship.name);
   }
+  if (!gameShips) throw new Error('No Starbased ship accounts');
   if (!catalog.size) throw new Error('SAGE ship catalog unavailable');
   return catalog;
 }
@@ -123,7 +127,7 @@ export function readFleet(contract: Contract, faction: number, account: FleetAcc
 export async function prepareAccept(wallet: string, profile: string, faction: number, config: Config) {
   const sdk = rentalSdk();
   const borrower = createNoopSigner(address(wallet));
-  const game = address(sdk.getAddresses().gameId);
+  const game = address(MAINNET_SAGE_GAME);
   const vault = config.data.slyvault;
   const mint = config.data.atlasMint;
   const [accounts, authority, borrowerTokenAccount, vaultTokenAccount] = await Promise.all([

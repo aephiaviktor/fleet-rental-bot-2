@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { defaults, firstMatch, validateStrategy, type Metrics, type Rule } from '../src/snipper-rules.js';
 import { claim, openStrategyStore, saveStrategy, strategyFor } from '../src/snipper-store.js';
 import { DEFAULT_SETTINGS } from '../src/settings-store.js';
-import { cacheShipCatalog, prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
+import { shipCatalog, cacheShipCatalog, prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
 import { ATLAS_MINT } from '../src/funding.js';
 import { createSenderTransactionPreparer } from '../src/lcfs.js';
 import { rentalSdk } from '../src/rental-sdk.js';
@@ -108,7 +108,10 @@ test('FleetShips quantities must agree with the fleet and use known SAGE address
 });
 
 const protocol = {data:{atlasMint:ATLAS_MINT,slyvault:key(7),stardustToAtlas:100000000n}} as unknown as Config;
-const contract = {address:key(6),data:{gameId:rentalSdk().getAddresses().gameId,fleet:key(5),thread:key(4),
+// Use a recorded SRSLY transaction so the fixture cannot inherit an incorrect SDK default.
+const history = JSON.parse(readFileSync('test/fixtures/history/3ZT6.json','utf8'));
+const game = address(history.transaction.message.accountKeys.find((k:string)=>k.startsWith('GAME')));
+const contract = {address:key(6),data:{gameId:game,fleet:key(5),thread:key(4),
   activeRental:empty,queuedRental:empty,toClose:false,createdAt:1n,staleSince:0n,rate:300000000000n,
   durationMinSeconds:86400n,durationMaxSeconds:2073600n,cancelDelayMin:86400n, owner:key(1)}} as unknown as Contract;
 
@@ -131,10 +134,12 @@ test('Offline Sender Max accept rental fits one packet even with borrower initia
     return Response.json({jsonrpc:'2.0',id:payload.id,result:{context:{slot:1},value:{blockhash:empty,lastValidBlockHeight:180}}});
   });
   const accept = await prepareAccept(wallet,key(3),1,protocol);
+  await assert.rejects(accept({...contract,data:{...contract.data,gameId:key(20)}},24,false),/Contract unavailable/);
   const sign = await createSenderTransactionPreparer({...DEFAULT_SETTINGS,rpcUrl:'https://test.invalid',heliusApiKey:'test',
     walletAddress:wallet,heliusSenderTipSol:0.001},secret);
   for (const initialize of [true,false]) {
     const instructions = await accept(contract,24,initialize);
+    assert.ok(instructions.some(ix=>ix.accounts?.some(a=>a.address===game)));
     const signed = await sign(instructions);
     const size = Buffer.from(signed.wire,'base64').length;
     assert.ok(size <= 1232, String(size));
@@ -216,7 +221,13 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
     switch(method){
       case 'getAccountInfo': value=accounts.get(params[0]) ?? null; break;
       case 'getProgramAccounts':
-        if (params[0]===sage) return Response.json({jsonrpc:'2.0',id,result:[{pubkey:key(17),account:account(sage,ship)}]});
+        if (params[0]===sage) {
+          const other = Buffer.from(ship);
+          other.set(getAddressEncoder().encode(key(20)),9);
+          return Response.json({jsonrpc:'2.0',id,result:[
+            {pubkey:key(17),account:account(sage,ship)}, {pubkey:key(18),account:account(sage,other)}
+          ]});
+        }
         value=Array.from({length:scanning?51:1},(_,i)=>({pubkey:key(11+i),account:listing}));
         if (scanning) {
           const unsupported=Buffer.from(legacy);
@@ -246,7 +257,8 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
   if (mode==='both') {
     scanning=true;
     const settings={rpcUrl:'http://127.0.0.1:'+ws.address().port,playerProfile:profile,walletAddress:wallet};
-    const catalog=Promise.resolve(new Map([[key(17),'Armstrong IMP']]));
+    const catalog=shipCatalog(settings.rpcUrl);
+    assert.deepEqual([...(await catalog)],[[key(17),'Armstrong IMP']]);
     const market = await scanMarket(settings,catalog);
     assert.equal(market.skipped,1);
     const draft={...defaults,valuations:[{...valuation,days:24,on:false}]};

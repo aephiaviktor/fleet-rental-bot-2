@@ -1,7 +1,7 @@
 import { address, createSolanaRpc, type Base64EncodedBytes } from '@solana/kit';
 import { FACTION_IDS, resolveBonusFaction } from './bonus-strategy.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID } from './model.js';
-import { rentalSdk } from './rental-sdk.js';
+import { MAINNET_SAGE_GAME, rentalSdk } from './rental-sdk.js';
 import { listingAt } from './snipper.js';
 import { contractDecoder, discriminator, readFleet, rosterAddress, shipCatalog } from './snipper-sage.js';
 import { firstMatch, fleetValue, validateStrategy, type Listing, type Metrics, type Strategy } from './snipper-rules.js';
@@ -25,6 +25,8 @@ function rpcReason(error:unknown) {
   if (/min(imum)? context slot|node is behind|slot was not reached/i.test(message)) return 'RPC node is behind the market snapshot. Retry shortly.';
   if (/timeout|timed out|abort/i.test(message)) return 'Request timed out. Retry shortly.';
   if (/excluded from account secondary indexes|method not found|not supported/i.test(message)) return 'RPC provider does not support this scan.';
+  if (message === 'Empty SAGE ship response') return 'RPC returned no SAGE ship accounts.';
+  if (message === 'No Starbased ship accounts') return 'No valid ship accounts for the Starbased game.';
   if (/SAGE ship catalog unavailable/.test(message)) return 'No recognized SAGE ships returned.';
   return 'Could not load data. Retry the check.';
 }
@@ -68,7 +70,7 @@ export async function scanMarket(settings: Context, catalog: Promise<Map<string,
       if (bytes.readUInt32LE(8) === 1) { skipped++; continue; }
       throw new CheckFailure('SRSLY contracts','Cannot decode contract ' + pubkey);
     }
-    if (data.gameId !== sdk.getAddresses().gameId || data.owner === walletAddress || data.ownerProfile === playerProfile) continue;
+    if (data.gameId !== MAINNET_SAGE_GAME || data.owner === walletAddress || data.ownerProfile === playerProfile) continue;
     const contract = {address:pubkey,data};
     const listing = listingAt(contract,protocol,now);
     if (listing) available.push({contract,listing});

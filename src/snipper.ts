@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { FACTION_IDS, resolveBonusFaction } from './bonus-strategy.js';
 import { ATLAS_MINT, availableAtlasFromSnapshot, loadAtlasBalance, recordPendingFunding } from './funding.js';
 import { createSenderTransactionPreparer, submitPreparedToHelius } from './lcfs.js';
-import { rentalSdk } from './rental-sdk.js';
+import { MAINNET_SAGE_GAME, rentalSdk } from './rental-sdk.js';
 import type { AppSettings } from './settings-store.js';
 import { valuationEligible, eligibleRules, firstMatch, labels, type Metrics, type Strategy } from './snipper-rules.js';
 import { ships } from './snipper-ships.js';
@@ -169,7 +169,7 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
       const bytes = Buffer.from(row.data,'base64');
       if (!bytes.subarray(0,8).equals(discriminator)) return;
       const contract = { address:address(row.address), data:contractDecoder.decode(bytes) };
-      if (contract.data.gameId !== sdk.getAddresses().gameId || contract.data.owner === wallet
+      if (contract.data.gameId !== MAINNET_SAGE_GAME || contract.data.owner === wallet
         || contract.data.ownerProfile === profile) return;
       const listing = listingAt(contract, protocol, now());
       if (!listing) return;

@@ -608,7 +608,7 @@ async function loadSettingsWithSecrets() {
     await writeSecureValues({ aephiaApiKey });
     await saveSettings(settingsPath(), { ...settings, aephiaApiKey: '' });
   }
-  return { ...settings, aephiaApiKey, hotWalletSecret: await readSecureValue('hotWalletSecret') };
+  return { ...settings, aephiaApiKey, heliusApiKey: await readSecureValue('heliusApiKey'), hotWalletSecret: await readSecureValue('hotWalletSecret') };
 }
 
 function aephiaTokenKey(token) {
@@ -679,6 +679,7 @@ async function loadRuntimeSettings() {
 function secureSettingsStatus(settings) {
   return {
     aephiaApiKey: Boolean(settings.aephiaApiKey),
+    heliusApiKey: Boolean(settings.heliusApiKey),
     hotWalletSecret: Boolean(settings.hotWalletSecret),
   };
 }
@@ -884,6 +885,7 @@ ipcMain.handle('settings:load', async () => {
     useRpcLimiter: false,
     rpcRequestsPerSecond: getRpcRequestsPerSecond(sharedDatabasePath()),
     aephiaApiKey: '',
+    heliusApiKey: '',
     hotWalletSecret: '',
     hotWalletAddress: hotWalletAddress(settings),
     secureSettingsStatus: secureSettingsStatus(settings),
@@ -897,6 +899,7 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   ]);
   const current = await loadSettingsWithSecrets();
   const replacementKey = String(settings?.aephiaApiKey || '').trim();
+  const senderKey = String(settings?.heliusApiKey || '').trim();
   const replacementWallet = String(settings?.hotWalletSecret || '').trim();
   const nextWallet = replacementWallet || current.hotWalletSecret;
   if (replacementKey) {
@@ -906,6 +909,7 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   if (replacementWallet) getHotWalletAddressFromSecret(replacementWallet);
   const replacements = {};
   if (replacementKey) replacements.aephiaApiKey = replacementKey;
+  if (senderKey || settings?.clearHeliusApiKey) replacements.heliusApiKey = senderKey;
   if (replacementWallet) replacements.hotWalletSecret = replacementWallet;
   const nextSettings = validateSettings({ ...current, ...settings, aephiaApiKey: '',
     walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress });
@@ -913,7 +917,7 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   await saveSettings(settingsPath(), nextSettings);
   setRpcRequestsPerSecond(sharedDatabasePath(), nextSettings.rpcRequestsPerSecond);
   refreshBonusStrategy();
-  const next = { ...current, aephiaApiKey: replacementKey || current.aephiaApiKey, hotWalletSecret: nextWallet };
+  const next = { ...current, ...replacements, aephiaApiKey: replacementKey || current.aephiaApiKey, hotWalletSecret: nextWallet };
   return { ok: true, hotWalletAddress: hotWalletAddress(next), secureSettingsStatus: secureSettingsStatus(next) };
 });
 

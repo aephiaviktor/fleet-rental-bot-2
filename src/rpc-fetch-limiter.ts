@@ -39,7 +39,8 @@ function safeRpcMethod(method: string): string {
 function rpcProvider(input: RequestInfo | URL): string {
   try {
     const value = input instanceof Request ? input.url : String(input);
-    return new URL(value).hostname === 'sender.helius-rpc.com' ? 'Helius Sender' : 'Direct RPC';
+    const url = new URL(value);
+    return url.hostname === 'beta.helius-rpc.com' && url.pathname === '/fast' ? 'Helius Sender' : 'Direct RPC';
   } catch {
     return 'Direct RPC';
   }

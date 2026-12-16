@@ -92,7 +92,7 @@ test('FCFS can use the configured RPC, with priority fee and no Helius tip', asy
   const wallet = address('FiELMQBWWxRtv78dQQcpD2McCsrRZMhgbXETrH1EyMk7');
   const rpcUrl = 'https://rpc.example.test';
   const settings = { ...DEFAULT_SETTINGS, rpcUrl, ...DEFAULT_SETTINGS.bonusSender, transactionPriorityFeeMicroLamports: 2500 };
-  const helius = { ...settings, useHeliusSender: true };
+  const helius = { ...settings, useHeliusSender: true, heliusApiKey: 'example' };
   const directFees = lcfsFeeInstructions(settings, wallet);
   assert.equal(directFees.length, 1);
   assert.equal(Buffer.from(directFees[0].data!).readBigUInt64LE(1), 2500n);
@@ -109,9 +109,28 @@ test('FCFS can use the configured RPC, with priority fee and no Helius tip', asy
   try {
     assert.equal(await submitPreparedTransaction('AA==', settings), signature);
     assert.equal(await submitPreparedTransaction('AA==', helius), signature);
-    assert.deepEqual(calls.map(call => new URL(call.url).origin), [rpcUrl, 'https://sender.helius-rpc.com']);
+    assert.deepEqual(calls.map(call => call.url), [rpcUrl, 'https://beta.helius-rpc.com/fast?api-key=example&swqos_only=true']);
     assert.deepEqual(calls.map(call => call.payload.method), ['sendTransaction', 'sendTransaction']);
     assert.notEqual(calls[0].payload.params[1].skipPreflight, true);
     assert.equal(calls[1].payload.params[1].skipPreflight, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Sender reuses only Helius RPC keys and reports gateway failures without exposing credentials', async () => {
+  const settings = { ...DEFAULT_SETTINGS, rpcUrl: 'https://mainnet.helius-rpc.com/?api-key=private-key', heliusSenderTipSol: 0.001 };
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    calls++;
+    assert.equal(String(input), 'https://beta.helius-rpc.com/fast?api-key=private-key');
+    return new Response('Regional Sender unavailable private-key', { status: 410 });
+  };
+  try {
+    await assert.rejects(submitPreparedTransaction('AA==', settings), /HTTP 410 · Regional Sender unavailable \[redacted\]$/);
+    await assert.rejects(submitPreparedTransaction('AA==', {
+      ...settings, rpcUrl: 'https://mainnet.helius-rpc.com.example.org/?api-key=private-key',
+    }), /Helius project API key/);
+    assert.equal(calls, 1);
+    assert.equal(validateSettings({ ...settings, heliusApiKey: 'override' }).heliusApiKey, undefined);
   } finally { globalThis.fetch = originalFetch; }
 });

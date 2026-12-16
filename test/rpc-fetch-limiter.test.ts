@@ -77,7 +77,7 @@ test('does not automatically retry transaction submission after a 429', async ()
       calls += 1;
       return new Response('{}', { status: 429, headers: { 'retry-after': '1' } });
     }, { now: () => nowMs });
-    const response = await limitedFetch('https://sender.helius-rpc.com/fast', {
+    const response = await limitedFetch('https://beta.helius-rpc.com/fast?api-key=test', {
       method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'sendTransaction', params: [] }),
     });
     assert.equal(response.status, 429);

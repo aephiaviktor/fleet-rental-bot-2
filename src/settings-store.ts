@@ -11,6 +11,8 @@ export interface SenderSettings {
 export interface AppSettings extends SenderSettings {
   version: 1;
   aephiaApiKey: string;
+  /** Runtime only. The optional Sender override lives in OS secure storage. */
+  heliusApiKey?: string;
   playerProfile: string;
   /** Legacy flag retained only for settings-file compatibility; the general limiter is no longer used. */
   useRpcLimiter: boolean;

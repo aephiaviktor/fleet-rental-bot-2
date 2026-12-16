@@ -316,12 +316,16 @@ export async function executeBonusBid(
 
     recordPendingFunding(walletAddress, prepared.wire, required);
     // Funding is reserved before sending, so the wallet lock can be released while Sender responds.
-    return { acknowledged: submitPreparedTransaction(prepared.wire, senderSettings).then(() => true, () => false) };
+    return { failure: submitPreparedTransaction(prepared.wire, senderSettings).then(
+      () => null,
+      (error: unknown) => error instanceof Error && error.message.startsWith('Helius Sender HTTP ')
+        ? error.message : 'Bid acknowledgement unavailable',
+    ) };
   }));
-  if (!('acknowledged' in submission)) return submission;
-  if (!await submission.acknowledged) {
-    const sender = senderSettings.useHeliusSender ? 'Helius Sender' : 'Direct RPC';
-    return { status: 'pending', detail: `${sender} did not acknowledge the bid · confirmation pending` };
+  if (!('failure' in submission)) return submission;
+  const failure = await submission.failure;
+  if (failure) {
+    return { status: 'pending', detail: `${failure} · confirmation pending` };
   }
   return { status: 'submitted', detail: `FCFS bid submitted · ${bidAtlas.toLocaleString(undefined, { maximumFractionDigits: 2 })} ATLAS` };
 }

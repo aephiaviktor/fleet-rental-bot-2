@@ -29,7 +29,7 @@ import { findRecentWarmUpRenter, hasRecentOpponentBid } from './lcfs-opponent-hi
 import { withRpcDeadline } from './rpc-fetch-limiter.js';
 
 const { RentalStatus } = createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
-const HELIUS_SENDER_ENDPOINT = 'https://sender.helius-rpc.com/fast';
+const HELIUS_SENDER_ENDPOINT = 'https://beta.helius-rpc.com/fast';
 const HELIUS_TIP_ACCOUNT = '4ACfpUFoaSD9bfPdeu6DBt89gB6ENTeHBXCAi87NhDEE';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
@@ -569,7 +569,7 @@ export async function executeLcfsAttempt(
           const localMs = now();
           const chainMs = chainNow();
           const signature = await (dependencies.submitPrepared ? dependencies.submitPrepared(candidate.wireTransaction)
-            : submitPreparedToHelius(candidate.wireTransaction, AbortSignal.timeout(Math.max(1, end - chainMs))));
+            : submitPreparedToHelius(candidate.wireTransaction, settings, AbortSignal.timeout(Math.max(1, end - chainMs))));
           await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
             localMs, chainMs, remainingMs: end - chainMs, submitDurationMs: now() - localMs });
           return signature;
@@ -689,7 +689,7 @@ export async function executeLcfsAttempt(
       const sentChainMs = chainNow();
       const signature = await (dependencies.submitPrepared
         ? dependencies.submitPrepared(candidate.wireTransaction)
-        : submitPreparedToHelius(candidate.wireTransaction,
+        : submitPreparedToHelius(candidate.wireTransaction, settings,
           AbortSignal.timeout(Math.max(1, rentalEndsAtMs - sentChainMs))));
       submissions.push({ lane, signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas });
       await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
@@ -872,6 +872,7 @@ export async function prepareSenderTransaction(
 }
 
 export async function createSenderTransactionPreparer(settings: AppSettings, hotWalletSecret: string) {
+  if (settings.useHeliusSender) heliusSenderUrl(settings);
   const secret = decodeSecret(hotWalletSecret);
   try {
     if (secret.length !== 64) throw new Error('Hot wallet secret must contain exactly 64 bytes');
@@ -898,8 +899,23 @@ export async function createSenderTransactionPreparer(settings: AppSettings, hot
   }
 }
 
-export async function submitPreparedToHelius(wireTransaction: string, signal?: AbortSignal): Promise<string> {
-  const response = await fetch(HELIUS_SENDER_ENDPOINT, {
+type SenderConfig = Pick<AppSettings, 'rpcUrl' | 'heliusApiKey' | 'heliusSenderTipSol'>;
+
+function heliusSenderUrl(settings: SenderConfig): URL {
+  const rpc = new URL(settings.rpcUrl);
+  const heliusRpc = rpc.protocol === 'https:' && rpc.hostname.endsWith('.helius-rpc.com');
+  const key = settings.heliusApiKey?.trim() || (heliusRpc && rpc.searchParams.get('api-key')?.trim());
+  if (!key) throw new Error('Helius Sender requires a Helius project API key in Settings');
+  const url = new URL(HELIUS_SENDER_ENDPOINT);
+  url.searchParams.set('api-key', key);
+  if (lcfsTipLamports(settings) < 1_000_000n) url.searchParams.set('swqos_only', 'true');
+  return url;
+}
+
+export async function submitPreparedToHelius(wireTransaction: string, settings: SenderConfig, signal?: AbortSignal): Promise<string> {
+  const url = heliusSenderUrl(settings);
+  const response = await fetch(url, {
+    redirect: 'error',
     method: 'POST',
     signal,
     headers: { 'Content-Type': 'application/json' },
@@ -908,15 +924,28 @@ export async function submitPreparedToHelius(wireTransaction: string, signal?: A
       params: [wireTransaction, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }],
     }),
   });
-  const payload = await response.json() as { result?: string; error?: { code?: number; message?: string } };
-  if (!response.ok || payload.error || !payload.result) {
-    throw new Error(`Helius Sender failed${payload.error?.code ? ` (${payload.error.code})` : ''}: ${payload.error?.message ?? response.statusText}`);
+  const body = await response.text();
+  const failure = (message: string) => {
+    const key = url.searchParams.get('api-key')!;
+    const safe = message.replaceAll(key, '[redacted]').replaceAll(encodeURIComponent(key), '[redacted]')
+      .replace(/api-key=[^&\s]+/gi, 'api-key=[redacted]').replace(/\s+/g, ' ').trim().slice(0, 180);
+    return new Error(`Helius Sender HTTP ${response.status} · ${safe || 'Empty response'}`);
+  };
+  let payload: { result?: unknown; error?: { code?: number; message?: string } } | null;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    throw failure(body);
+  }
+  if (!response.ok || payload?.error || typeof payload?.result !== 'string' || !payload.result) {
+    const code = payload?.error?.code;
+    throw failure(`${code == null ? '' : '(' + code + ') '}${payload?.error?.message || 'Missing transaction signature'}`);
   }
   return payload.result;
 }
 
-export function submitPreparedTransaction(wire: string, settings: Pick<AppSettings, 'useHeliusSender' | 'rpcUrl'>): Promise<string> {
-  if (settings.useHeliusSender) return submitPreparedToHelius(wire);
+export function submitPreparedTransaction(wire: string, settings: SenderConfig & Pick<AppSettings, 'useHeliusSender'>): Promise<string> {
+  if (settings.useHeliusSender) return submitPreparedToHelius(wire, settings);
   return createSolanaRpc(settings.rpcUrl).sendTransaction(wire as Base64EncodedWireTransaction, {
     encoding: 'base64', preflightCommitment: 'confirmed', maxRetries: 0n,
   }).send();

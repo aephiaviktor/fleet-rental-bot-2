@@ -809,7 +809,7 @@ function refreshSnipper() {
 }
 
 for (const action of ['load', 'check', 'save', 'status']) {
-  ipcMain.handle('snipper:' + action, async (event, profile, config) => {
+  ipcMain.handle(action === 'check' ? 'sniper:check' : 'snipper:' + action, async (event, profile, config) => {
     requireTrustedUpdaterRenderer(event);
     if (action === 'status') {
       if (!stopStrategy || aephiaAccessState?.status !== 'valid') return null;

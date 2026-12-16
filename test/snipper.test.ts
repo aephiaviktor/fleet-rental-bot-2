@@ -12,7 +12,7 @@ import { cacheShipCatalog, prepareAccept, empty, decodeRoster, type Config, type
 import { ATLAS_MINT } from '../src/funding.js';
 import { createSenderTransactionPreparer } from '../src/lcfs.js';
 import { rentalSdk } from '../src/rental-sdk.js';
-import { createRuleChecker, scanMarket } from '../src/snipper-check.js';
+import { createRuleChecker, scanMarket, preview } from '../src/snipper-check.js';
 import { listingAt, opportunity } from '../src/snipper.js';
 
 const key = (n: number) => getAddressDecoder().decode(Buffer.alloc(32,n));
@@ -205,6 +205,9 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
   const messages: string[]=[];
   const sent: unknown[]=[];
   let scanning = false;
+  let scanCase = 'normal';
+  const legacy = Buffer.from(listing.data[0],'base64').subarray(0,-10);
+  legacy.writeUInt32LE(1,8);
   const batches: number[]=[];
   t.mock.method(globalThis,'fetch',async (_url:string, init:RequestInit)=>{
     const {method,params,id} = JSON.parse(String(init.body));
@@ -214,12 +217,22 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
       case 'getAccountInfo': value=accounts.get(params[0]) ?? null; break;
       case 'getProgramAccounts':
         if (params[0]===sage) return Response.json({jsonrpc:'2.0',id,result:[{pubkey:key(17),account:account(sage,ship)}]});
-        value=Array.from({length:scanning?51:1},(_,i)=>({pubkey:key(11+i),account:listing})); break;
+        value=Array.from({length:scanning?51:1},(_,i)=>({pubkey:key(11+i),account:listing}));
+        if (scanning) {
+          const unsupported=Buffer.from(legacy);
+          if (scanCase==='broken') unsupported.writeUInt32LE(2,8);
+          value.push({pubkey:key(80),account:account(program,unsupported)});
+          if (scanCase==='bare') return Response.json({jsonrpc:'2.0',id,result:value});
+        }
+        break;
       case 'getLatestBlockhash': value={blockhash:empty,lastValidBlockHeight:200};break;
       case 'getMultipleAccounts':
         if (scanning) {
           batches.push(params[0].length);
           value=params[0].map((k:string)=>account(sage,k===rosterKey?roster:bytes));
+          if (scanCase==='partial') value.pop();
+          if (scanCase==='missing') value[0]=null;
+          if (scanCase==='roster') value[1]=null;
           break;
         }
         value=[account(sage,bytes),account('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',token)];
@@ -232,11 +245,29 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
   });
   if (mode==='both') {
     scanning=true;
-    const market = await scanMarket({rpcUrl:'http://127.0.0.1:'+ws.address().port,playerProfile:profile,walletAddress:wallet},
-      Promise.resolve(new Map([[key(17),'Armstrong IMP']])));
+    const settings={rpcUrl:'http://127.0.0.1:'+ws.address().port,playerProfile:profile,walletAddress:wallet};
+    const catalog=Promise.resolve(new Map([[key(17),'Armstrong IMP']]));
+    const market = await scanMarket(settings,catalog);
+    assert.equal(market.skipped,1);
+    const draft={...defaults,valuations:[{...valuation,days:24,on:false}]};
+    const result=preview(draft,market);
+    assert.equal(result.count,51);
+    assert.equal(result.matches[0].total,72000);
     assert.equal(market.fleets.length,51);
     assert.equal(market.fleets[0].metrics.ships?.get('Armstrong IMP'),1);
     assert.deepEqual(batches,[100,2]);
+    scanCase='bare';
+    assert.equal((await scanMarket(settings,catalog)).fleets.length,51);
+    scanCase='missing';
+    assert.equal((await scanMarket(settings,catalog)).fleets.length,49);
+    scanCase='partial';
+    await assert.rejects(scanMarket(settings,catalog),/Fleet batch 1 .*Incomplete RPC response/);
+    scanCase='roster';
+    await assert.rejects(scanMarket(settings,catalog),/Invalid ship roster for contract/);
+    scanCase='broken';
+    await assert.rejects(scanMarket(settings,catalog),/Cannot decode contract/);
+    await assert.rejects(scanMarket(settings,Promise.reject(new Error('429 https://rpc.invalid/?api-key=SECRET'))),
+      (e:Error)=>e.message.includes('SAGE ship catalog') && e.message.includes('rate limit') && !e.message.includes('SECRET'));
     assert.equal(sent.length,0);
     scanning=false;
     methods.length=0;
@@ -295,7 +326,7 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   }
   const data = preferences(':memory:','mock');
   const context = {
-    window:{fleetRentalBot:{loadSnipper:async()=>data,checkSnipper:async()=>({
+    window:{fleetRentalBot:{loadSnipper:async()=>data,checkSniper:async()=>({
       count:0,scanned:2,at:Date.now(),expires:Date.now()+300000,matches:[]})}},
     document:{addEventListener:(_name:string,fn:()=>void)=>fn()},
     $,

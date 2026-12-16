@@ -288,6 +288,7 @@ function showSnipperPreview(result) {
     : 'No currently available fleets match your rules.',count?'warning':''));
   root.append(el('small',result.scanned+' available fleets checked · '+(result.cached?'Cached snapshot':'Snapshot')+
     ' at '+new Date(result.at).toLocaleTimeString()+' · All matching rules shown, including disabled ones. Only the first enabled match can rent.'));
+  if (result.skipped) root.append(el('small',result.skipped+' legacy or missing fleet records skipped.'));
   if (!count) return;
   const table = el('table');
   const header = el('tr');
@@ -317,7 +318,7 @@ async function editSnipper(save) {
       config.crew = $('snipper-crew').checked;
       config.sender = $('snipper-max').checked;
       if (checking) {
-        const preview = await snipperApi.checkSnipper(snipperData.profile,config);
+        const preview = await snipperApi.checkSniper(snipperData.profile,config);
         if (generation !== snipperRequest) return;
         snipperCheckedUntil = preview.expires;
         showSnipperPreview(preview);
@@ -353,7 +354,7 @@ async function editSnipper(save) {
       renderSnipperRules();
     }
     $('snipper-result').className = 'warning';
-    $('snipper-result').textContent = error.message;
+    $('snipper-result').textContent = error.message.replace(/^Error invoking remote method 'snipp?er:[^']+': (?:Error: )?/, '');
   } finally {
     if (generation === snipperRequest) $('snipper-save').disabled = $('snipper-form').disabled = !snipperData;
   }

@@ -8,8 +8,34 @@ import { firstMatch, fleetValue, validateStrategy, type Listing, type Metrics, t
 
 type Context = {playerProfile:string; walletAddress:string; rpcUrl:string};
 type Candidate = {name:string; listing:Listing; metrics:Metrics; contract:string};
-type Market = {at:number; fleets:Candidate[]};
+type Market = {at:number; fleets:Candidate[]; skipped?: number};
 const fiveMinutes = 300_000;
+
+// Only display controlled diagnostics. Provider messages can contain a private RPC URL.
+class CheckFailure extends Error {
+  constructor(stage:string, detail:string) {
+    super('Market check incomplete · ' + stage + ' · ' + detail);
+  }
+}
+
+function rpcReason(error:unknown) {
+  const message = error instanceof Error ? error.message : '';
+  if (/429|rate limit|too many requests/i.test(message)) return 'RPC rate limit reached. Retry shortly.';
+  if (/401|403|unauthorized|forbidden/i.test(message)) return 'RPC access denied. Check the provider settings.';
+  if (/min(imum)? context slot|node is behind|slot was not reached/i.test(message)) return 'RPC node is behind the market snapshot. Retry shortly.';
+  if (/timeout|timed out|abort/i.test(message)) return 'Request timed out. Retry shortly.';
+  if (/excluded from account secondary indexes|method not found|not supported/i.test(message)) return 'RPC provider does not support this scan.';
+  if (/SAGE ship catalog unavailable/.test(message)) return 'No recognized SAGE ships returned.';
+  return 'Could not load data. Retry the check.';
+}
+
+async function stage<T>(name:string,request:Promise<T>) {
+  try { return await request; }
+  catch (error) { throw new CheckFailure(name,rpcReason(error)); }
+}
+
+const fleetErrors = new Set(['Missing fleet','Invalid fleet','Fleet mismatch','Invalid ship roster',
+  'FleetShips account mismatch','Incomplete ship roster','Unrecognized SAGE ship','Ship count mismatch']);
 
 export async function scanMarket(settings: Context, catalog: Promise<Map<string,string>>): Promise<Market> {
   const {rpcUrl,playerProfile,walletAddress} = settings;
@@ -17,35 +43,61 @@ export async function scanMarket(settings: Context, catalog: Promise<Map<string,
   const sdk = rentalSdk();
   const at = Date.now();
   const [faction, protocol, now, contracts, ships] = await Promise.all([
-    resolveBonusFaction(playerProfile,rpcUrl), sdk.fetchConfig(rpcUrl), sdk.fetchChainNowSeconds(rpcUrl),
-    rpc.getProgramAccounts(address(NEXT_GEN_SRSLY_PROGRAM_ID), {
+    stage('Player faction', resolveBonusFaction(playerProfile,rpcUrl)),
+    stage('SRSLY configuration', sdk.fetchConfig(rpcUrl)),
+    stage('Chain clock', sdk.fetchChainNowSeconds(rpcUrl)),
+    stage('SRSLY contracts', rpc.getProgramAccounts(address(NEXT_GEN_SRSLY_PROGRAM_ID), {
       commitment:'confirmed', encoding:'base64', withContext:true,
       filters:[{memcmp:{offset:0n,encoding:'base64',bytes:discriminator.toString('base64') as Base64EncodedBytes}}],
-    }).send(), catalog,
+    }).send()), stage('SAGE ship catalog', catalog),
   ]);
   const available = [];
-  for (const {pubkey,account} of contracts.value) {
-    const data = contractDecoder.decode(Buffer.from(account.data[0],'base64'));
+  let skipped = 0;
+  // SRSLY v1 and v2 share a discriminator. Like the SDK, tolerate legacy
+  // layouts, but reject malformed current accounts or truncated RPC responses.
+  const rows = Array.isArray(contracts) ? contracts as typeof contracts.value : contracts.value;
+  if (!Array.isArray(rows) || !rows.length) throw new CheckFailure('SRSLY contracts','No contract data returned.');
+  for (const {pubkey,account} of rows) {
+    const bytes = Buffer.from(account.data[0],'base64');
+    if (!bytes.subarray(0,8).equals(discriminator) || bytes.length < 12 ||
+        (account.space != null && Number(account.space) !== bytes.length))
+      throw new CheckFailure('SRSLY contracts','Invalid or truncated contract ' + pubkey);
+    let data;
+    try { data = contractDecoder.decode(bytes); }
+    catch {
+      if (bytes.readUInt32LE(8) === 1) { skipped++; continue; }
+      throw new CheckFailure('SRSLY contracts','Cannot decode contract ' + pubkey);
+    }
     if (data.gameId !== sdk.getAddresses().gameId || data.owner === walletAddress || data.ownerProfile === playerProfile) continue;
     const contract = {address:pubkey,data};
     const listing = listingAt(contract,protocol,now);
     if (listing) available.push({contract,listing});
   }
+  if (skipped === rows.length) throw new CheckFailure('SRSLY contracts','No supported contracts returned.');
   const fleets: Candidate[] = [];
   for (let start=0; start<available.length; start+=50) {
     const batch = available.slice(start,start+50);
     const keys = (await Promise.all(batch.map(async ({contract}) =>
       [contract.data.fleet, await rosterAddress(contract.data.fleet)]))).flat();
-    const {value} = await rpc.getMultipleAccounts(keys,{
-      encoding:'base64',commitment:'confirmed',minContextSlot:contracts.context.slot,
-    }).send();
-    if (value.length !== keys.length) throw new Error('Incomplete batch');
+    const label = 'Fleet batch ' + (start/50+1);
+    const {value} = await stage(label,rpc.getMultipleAccounts(keys,{
+      encoding:'base64',commitment:'confirmed',minContextSlot:contracts.context?.slot,
+    }).send());
+    if (!Array.isArray(value) || value.length !== keys.length) throw new CheckFailure(label,'Incomplete RPC response.');
     batch.forEach(({contract,listing},i) => {
-      const fleet = readFleet(contract,FACTION_IDS[faction],value[i*2],value[i*2+1],keys[i*2+1],ships);
-      if (fleet) fleets.push({...fleet,contract:contract.address,listing});
+      // A closed fleet can disappear between the two confirmed reads.
+      if (value[i*2] === null) { skipped++; return; }
+      try {
+        const fleet = readFleet(contract,FACTION_IDS[faction],value[i*2],value[i*2+1],keys[i*2+1],ships);
+        if (fleet) fleets.push({...fleet,contract:contract.address,listing});
+      } catch (error) {
+        const reason = error instanceof Error && fleetErrors.has(error.message) ? error.message : 'Invalid SAGE data';
+        throw new CheckFailure(label, reason + ' for contract ' + contract.address);
+      }
     });
   }
-  return {at,fleets};
+  if (available.length && skipped === rows.length) throw new CheckFailure('Fleet data','No readable fleets returned.');
+  return {at,fleets,skipped};
 }
 
 // Evaluate disabled drafts independently so an earlier rule cannot hide a potential match.
@@ -60,7 +112,7 @@ export function preview(config: Strategy, market: Market) {
     return [{contract,name,rule:check.label,days:rule.days,rate:listing.rate,total:listing.rate*rule.days,
       value:'ships' in rule ? Number(fleetValue(rule,metrics))/1e8 : null}];
   }));
-  return {at:market.at,scanned:market.fleets.length,count:new Set(matches.map(m=>m.contract)).size,matches};
+  return {at:market.at,skipped:market.skipped ?? 0,scanned:market.fleets.length,count:new Set(matches.map(m=>m.contract)).size,matches};
 }
 
 function fingerprint(config: Strategy) {
@@ -107,9 +159,10 @@ export function createRuleChecker(scan=scanMarket, lookup=shipCatalog, now=Date.
       const current=snapshot;
       let market;
       try { market=await current.data; }
-      catch {
+      catch (error) {
         if (snapshot===current) snapshot=undefined;
-        throw new Error('Market check incomplete. Check your RPC connection and retry.');
+        if (error instanceof CheckFailure) throw error;
+        throw new CheckFailure('Market data',rpcReason(error));
       }
       const expires=market.at+fiveMinutes;
       if (generation!==request || now()>=expires) throw new Error('Check expired. Please check again.');

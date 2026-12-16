@@ -9,7 +9,7 @@ import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 test('Helius Sender defaults on for Fleet Reservations and off for Bonus Strategy', () => {
   assert.equal(DEFAULT_SETTINGS.useHeliusSender, true);
   assert.equal(DEFAULT_SETTINGS.transactionPriorityFeeMicroLamports, 1_000);
-  assert.equal(DEFAULT_SETTINGS.heliusSenderTipSol, 0.0002);
+  assert.equal(DEFAULT_SETTINGS.heliusSenderTipSol, 0.000005);
   assert.deepEqual(DEFAULT_SETTINGS.bonusSender, {
     useHeliusSender: false, transactionPriorityFeeMicroLamports: 1_000, heliusSenderTipSol: 0.0002,
   });
@@ -23,10 +23,21 @@ test('legacy settings preserve Fleet Reservations preferences and default Bonus 
   delete legacy.transactionPriorityFeeMicroLamports;
   delete legacy.heliusSenderTipSol;
   delete legacy.bonusSender;
+  delete legacy.adaptiveSenderMax;
+  delete legacy.senderMaxTipSol;
+  assert.equal(validateSettings({ ...legacy, heliusSenderTipSol: 0.0002 }).heliusSenderTipSol, 0.000005);
+  assert.equal(validateSettings({ ...legacy, heliusSenderTipSol: 0.0004 }).heliusSenderTipSol, 0.0004);
+  const high = validateSettings({ ...legacy, heliusSenderTipSol: 0.002 });
+  assert.equal(high.senderMaxTipSol, 0.002);
+  assert.equal(high.heliusSenderTipSol, 0.000005);
+  assert.equal(high.adaptiveSenderMax, true);
+  assert.deepEqual(validateSettings(high), high);
+  assert.throws(() => validateSettings({ ...high, senderMaxTipSol: 0.0009 }), /Sender Max tip/);
+  assert.throws(() => validateSettings({ ...high, heliusSenderTipSol: 0.001 }), /standard tip/);
   const migrated = validateSettings(legacy);
   assert.equal(migrated.useHeliusSender, true);
   assert.equal(migrated.transactionPriorityFeeMicroLamports, 1_000);
-  assert.equal(migrated.heliusSenderTipSol, 0.0002);
+  assert.equal(migrated.heliusSenderTipSol, 0.000005);
   assert.deepEqual(migrated.bonusSender, DEFAULT_SETTINGS.bonusSender);
   assert.equal(validateSettings({ ...legacy, useHeliusSender: false }).useHeliusSender, false);
   assert.equal(validateSettings({ ...legacy, heliusSenderTipSol: 0.0001 }).useHeliusSender, false);
@@ -34,7 +45,7 @@ test('legacy settings preserve Fleet Reservations preferences and default Bonus 
 
 test('each sender validates and retains its own priority fee and tip', () => {
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, transactionPriorityFeeMicroLamports: 1.5 }), /Transaction priority fee/);
-  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: true, heliusSenderTipSol: 0.0001 }), /at least 0.0002 SOL/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: true, heliusSenderTipSol: 0.000004 }), /at least 0.000005 SOL/);
   assert.equal(validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: false, heliusSenderTipSol: 0.0001 }).heliusSenderTipSol, 0.0001);
   const bonusSender = { useHeliusSender: false, transactionPriorityFeeMicroLamports: 2500, heliusSenderTipSol: 0.0001 };
   const settings = validateSettings({ ...DEFAULT_SETTINGS, bonusSender });
@@ -73,6 +84,15 @@ test('Settings UI exposes independent sender controls in the two strategy sectio
   const source = renderer.slice(renderer.indexOf('function renderSenderSettings('), renderer.indexOf('async function bootUnlocked('));
   const settingsUi = runInNewContext(`${source}\n({ renderSenderSettings, readSenderSettings });`, { $: control });
   settingsUi.renderSenderSettings(DEFAULT_SETTINGS);
+  const adaptive = control('settings-adaptive-sender-max');
+  const maxTip = control('settings-sender-max-tip');
+  assert.ok(adaptive.checked && !maxTip.disabled);
+  maxTip.value = '0.002';
+  assert.equal(settingsUi.readSenderSettings('settings-', DEFAULT_SETTINGS).senderMaxTipSol, 0.002);
+  adaptive.checked = false;
+  adaptive.onchange!();
+  assert.ok(maxTip.disabled && maxTip.label.hidden);
+  assert.equal(settingsUi.readSenderSettings('settings-', DEFAULT_SETTINGS).adaptiveSenderMax, false);
   const tip = control('settings-bonus-helius-sender-tip');
   const toggle = control('settings-bonus-use-helius-sender');
   assert.ok(tip.label.hidden && tip.disabled);
@@ -117,7 +137,7 @@ test('FCFS can use the configured RPC, with priority fee and no Helius tip', asy
 });
 
 test('Sender reuses only Helius RPC keys and reports gateway failures without exposing credentials', async () => {
-  const settings = { ...DEFAULT_SETTINGS, rpcUrl: 'https://mainnet.helius-rpc.com/?api-key=private-key', heliusSenderTipSol: 0.001 };
+  const settings = { ...DEFAULT_SETTINGS, rpcUrl: 'https://mainnet.helius-rpc.com/?api-key=private-key', adaptiveSenderMax: false, heliusSenderTipSol: 0.001 };
   const originalFetch = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async (input) => {

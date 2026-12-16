@@ -68,6 +68,8 @@ export type LcfsReservationPlan =
   | (ReadyAtlasReservationPlan & { watchOnly?: boolean; replacesBonusReservation?: string });
 
 interface PreparedLcfsCandidate {
+  tipSol: number;
+  maxWire?: string;
   fingerprint: string;
   wireTransaction: string;
   bidAtlas: number;
@@ -198,6 +200,22 @@ export function evaluateLcfsEligibility(
   return { kind: 'ready', executeAtMs: schedule.sendAtMs, plan, ...schedule };
 }
 
+export function lcfsSenderSettings(settings: AppSettings, remainingMs: number): AppSettings {
+  return settings.adaptiveSenderMax && remainingMs < 2_000
+    ? { ...settings, heliusSenderTipSol: settings.senderMaxTipSol }
+    : settings;
+}
+
+// Both signatures share the same instructions and cached blockhash. Only the chosen wire is sent.
+async function signCandidate(settings: AppSettings, sign: (fees: AppSettings) => Promise<string>) {
+  const maxFees = lcfsSenderSettings(settings, 0);
+  const [wireTransaction, maxWire] = await Promise.all([
+    sign(settings),
+    maxFees.heliusSenderTipSol !== settings.heliusSenderTipSol ? sign(maxFees) : undefined,
+  ]);
+  return { wireTransaction, maxWire, tipSol: settings.heliusSenderTipSol };
+}
+
 function candidateFingerprint(snapshot: FleetContractSnapshot, plan: Extract<LcfsReservationPlan, { kind: 'ready' }>): string {
   return JSON.stringify([
     snapshot.activeRentalEndsAtMs,
@@ -250,10 +268,9 @@ async function buildCandidate(
     snapshot: inspected.raw,
   });
   if (!Array.isArray(built)) throw new Error('SDK did not return an instruction array');
-  const wireTransaction = await (dependencies.prepareTransaction ?? prepareLcfsTransaction)(
-    built as Instruction[], settings, hotWalletSecret,
-  );
-  return { fingerprint: candidateFingerprint(inspected.mapped, inspected.plan), wireTransaction, bidAtlas: inspected.plan.bidAtlas,
+  const prepare = dependencies.prepareTransaction ?? prepareLcfsTransaction;
+  const signed = await signCandidate(settings, fees => prepare(built as Instruction[], fees, hotWalletSecret));
+  return { ...signed, fingerprint: candidateFingerprint(inspected.mapped, inspected.plan), bidAtlas: inspected.plan.bidAtlas,
     defender: inspected.mapped.reservationDefender, replacesBonusReservation: inspected.plan.replacesBonusReservation };
 }
 
@@ -273,22 +290,14 @@ async function prepareWarmCandidate(
   hotWalletSecret: string,
   dependencies: LcfsDependencies,
 ): Promise<PreparedLcfsCandidate> {
-  if (dependencies.prepareWarmTransaction) {
-    return {
-      fingerprint: `warm:${warmUpAddress}:${bidAtlas}`,
-      wireTransaction: await dependencies.prepareWarmTransaction({ warmUpAddress, bidAtlas, inspected, settings, hotWalletSecret }),
-      bidAtlas,
-      defender: warmUpAddress,
-    };
+  const prepare = dependencies.prepareWarmTransaction;
+  if (prepare) {
+    const signed = await signCandidate(settings, fees =>
+      prepare({ warmUpAddress, bidAtlas, inspected, settings: fees, hotWalletSecret }));
+    return { ...signed, fingerprint: `warm:${warmUpAddress}:${bidAtlas}`, bidAtlas, defender: warmUpAddress };
   }
   if (inspected.mapped.reservationDefender !== warmUpAddress) throw new Error('Warm defender changed');
-  const plan = { ...inspected.plan, bidAtlas };
-  const built = await (dependencies.build ?? buildUnsignedAtlasReservation)({
-    plan, walletAddress: settings.walletAddress, challengerProfile: settings.playerProfile, rpcUrl: settings.rpcUrl, snapshot: inspected.raw,
-  });
-  if (!Array.isArray(built)) throw new Error('SDK did not return an instruction array');
-  const wireTransaction = await (dependencies.prepareTransaction ?? prepareLcfsTransaction)(built as Instruction[], settings, hotWalletSecret);
-  return { fingerprint: `warm:${warmUpAddress}:${bidAtlas}`, wireTransaction, bidAtlas, defender: warmUpAddress };
+  return buildCandidate({ ...inspected, plan: { ...inspected.plan, bidAtlas } }, settings, hotWalletSecret, dependencies);
 }
 
 export async function executeLcfsAttempt(
@@ -392,7 +401,7 @@ export async function executeLcfsAttempt(
       if ('replacesBonusReservation' in input.plan && input.plan.replacesBonusReservation) return buildUnsignedAtlasReservation(input);
       return (await (reservationBuilder ?? buildUnsignedAtlasReservation))(input);
     }),
-    prepareTransaction: dependencies.prepareTransaction ?? (async instructions => (await (await warmTransactionPreparer())(instructions)).wire),
+    prepareTransaction: dependencies.prepareTransaction ?? (async (instructions, fees) => (await (await warmTransactionPreparer())(instructions, fees)).wire),
   };
   let closingOpponent: string | null = null;
   let closingOpponentLookup: Promise<string | null> | undefined;
@@ -431,8 +440,10 @@ export async function executeLcfsAttempt(
     return closingOpponent !== null;
   };
   const prepareCandidate = async (inspection: ReadyInspection) => {
-    if (candidateState.value?.fingerprint === candidateFingerprint(inspection.mapped, inspection.plan)) return candidateState.value;
-    try { return await buildCandidate(inspection, settings, hotWalletSecret, attemptDeps); }
+    const fees = lcfsSenderSettings(settings, rentalEndsAtMs - chainNow());
+    if (candidateState.value?.fingerprint === candidateFingerprint(inspection.mapped, inspection.plan)
+      && candidateState.value.tipSol === fees.heliusSenderTipSol) return candidateState.value;
+    try { return await buildCandidate(inspection, fees, hotWalletSecret, attemptDeps); }
     catch (error) {
       if (!inspection.plan.replacesBonusReservation) throw error;
       await dependencies.onSubmission?.({ lane: 'primary', status: 'failed', defender: inspection.mapped.reservationDefender,
@@ -508,7 +519,7 @@ export async function executeLcfsAttempt(
             candidate = await buildCandidate({
               raw: snapshot, mapped: { ...mapped, reservationDefender: defender },
               plan: { ...plan, action: defender === settings.walletAddress ? 'rebid' : 'reserve', bidAtlas, requestedDurationSeconds: duration },
-            }, settings, hotWalletSecret, attemptDeps);
+            }, lcfsSenderSettings(settings, end - sendAtMs), hotWalletSecret, attemptDeps);
             prepared.set(fingerprint, candidate);
           }
           return { candidate, lane, required: requiredAtlasFunding(mapped.rentalRateAtlasPerDay, duration, bidAtlas) };
@@ -569,7 +580,7 @@ export async function executeLcfsAttempt(
           const localMs = now();
           const chainMs = chainNow();
           const signature = await (dependencies.submitPrepared ? dependencies.submitPrepared(candidate.wireTransaction)
-            : submitPreparedToHelius(candidate.wireTransaction, settings, AbortSignal.timeout(Math.max(1, end - chainMs))));
+            : submitPreparedToHelius(candidate.wireTransaction, { ...settings, heliusSenderTipSol: candidate.tipSol }, AbortSignal.timeout(Math.max(1, end - chainMs))));
           await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
             localMs, chainMs, remainingMs: end - chainMs, submitDurationMs: now() - localMs });
           return signature;
@@ -633,13 +644,16 @@ export async function executeLcfsAttempt(
         if (replacementSubmitted) {
           return reportSkip(candidate, lane, 'Bonus reservation replacement already attempted or settings changed');
         }
-        const simulated = dependencies.simulateBonusReplacement
-          ? await dependencies.simulateBonusReplacement(candidate.wireTransaction)
-          : (await withRpcDeadline(AbortSignal.timeout(Math.max(1, Math.min(2_000, rentalEndsAtMs - chainNow()))),
-            () => createSolanaRpc(settings.rpcUrl).simulateTransaction(candidate.wireTransaction as Base64EncodedWireTransaction, {
-              commitment: 'processed', encoding: 'base64', sigVerify: true,
-            }).send())).value.err === null;
-        if (!simulated) return reportSkip(candidate, lane, 'Bonus reservation replacement simulation rejected the bid');
+      }
+      const simulateReplacement = async (wire: string) => {
+        if (dependencies.simulateBonusReplacement) return dependencies.simulateBonusReplacement(wire);
+        return (await withRpcDeadline(AbortSignal.timeout(Math.max(1, Math.min(2_000, rentalEndsAtMs - chainNow()))),
+          () => createSolanaRpc(settings.rpcUrl).simulateTransaction(wire as Base64EncodedWireTransaction, {
+            commitment: 'processed', encoding: 'base64', sigVerify: true,
+          }).send())).value.err === null;
+      };
+      if (candidate.replacesBonusReservation && !await simulateReplacement(candidate.wireTransaction)) {
+        return reportSkip(candidate, lane, 'Bonus reservation replacement simulation rejected the bid');
       }
       // Funding is read before the final state check, so balance RPC latency
       // never leaves an unchecked defender/active rental behind it.
@@ -674,22 +688,32 @@ export async function executeLcfsAttempt(
       if (available == null) return reportSkip(candidate, lane, 'Funding unknown: ATLAS balance could not be checked');
       if (available < required) return reportSkip(candidate, lane, `Insufficient ATLAS: need ${required}, available ${available}`);
       if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed during final checks');
-      await dependencies.recordIntent?.(candidate.wireTransaction, candidate.bidAtlas);
-      if (earliestSendAtMs !== undefined && chainNow() < earliestSendAtMs) {
-        await waitUntil(earliestSendAtMs - clockOffsetMs);
-      }
-      if (candidate.replacesBonusReservation && dependencies.canReplaceBonusReservation && !await dependencies.canReplaceBonusReservation()) {
-        return reportSkip(candidate, lane, 'Bonus reservation replacement settings changed');
-      }
-      // Intent persistence is asynchronous too. Never send after it crossed the deadline.
-      if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed while recording intent');
+      // A wait, simulation or intent write can cross T-2. Recheck before dispatch.
+      const needsMax = () => candidate.maxWire !== undefined
+        && lcfsSenderSettings(settings, rentalEndsAtMs - chainNow()).heliusSenderTipSol !== candidate.tipSol;
+      do {
+        if (candidate.maxWire && needsMax()) {
+          candidate = { ...candidate, wireTransaction: candidate.maxWire, maxWire: undefined, tipSol: settings.senderMaxTipSol };
+          if (candidate.replacesBonusReservation && !await simulateReplacement(candidate.wireTransaction)) {
+            return reportSkip(candidate, lane, 'Bonus reservation replacement simulation rejected the bid');
+          }
+        }
+        await dependencies.recordIntent?.(candidate.wireTransaction, candidate.bidAtlas);
+        if (earliestSendAtMs !== undefined && chainNow() < earliestSendAtMs) {
+          await waitUntil(earliestSendAtMs - clockOffsetMs);
+        }
+        if (candidate.replacesBonusReservation && dependencies.canReplaceBonusReservation && !await dependencies.canReplaceBonusReservation()) {
+          return reportSkip(candidate, lane, 'Bonus reservation replacement settings changed');
+        }
+        if (!hasTime()) return reportSkip(candidate, lane, 'Rental deadline passed while recording intent');
+      } while (needsMax());
       if (candidate.replacesBonusReservation) replacementSubmitted = true;
       (dependencies.recordPendingFunding ?? recordPendingFunding)(settings.walletAddress, candidate.wireTransaction, required);
       const startedAt = now();
       const sentChainMs = chainNow();
       const signature = await (dependencies.submitPrepared
         ? dependencies.submitPrepared(candidate.wireTransaction)
-        : submitPreparedToHelius(candidate.wireTransaction, settings,
+        : submitPreparedToHelius(candidate.wireTransaction, { ...settings, heliusSenderTipSol: candidate.tipSol },
           AbortSignal.timeout(Math.max(1, rentalEndsAtMs - sentChainMs))));
       submissions.push({ lane, signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas });
       await dependencies.onSubmission?.({ lane, status: 'submitted', signature, defender: candidate.defender, bidAtlas: candidate.bidAtlas,
@@ -743,6 +767,7 @@ export async function executeLcfsAttempt(
     const defender = inspected.mapped.reservationDefender;
     const fingerprint = candidateFingerprint(inspected.mapped, inspected.plan);
     if (sentStates.has(fingerprint)) continue;
+    const fees = lcfsSenderSettings(settings, rentalEndsAtMs - chainNow());
     const defensiveOpponent = defender === YAJQ_WALLET;
     const isWarm = defender !== null && !defensiveOpponent && warmSet.has(defender) && warmBase?.kind === 'ready';
     let candidate: PreparedLcfsCandidate;
@@ -753,7 +778,7 @@ export async function executeLcfsAttempt(
       if (bidAtlas > entry.maximumReservationBidAtlas) continue;
       const warmFingerprint = `${fingerprint}:${bidAtlas}`;
       if (!warmCandidate || warmCandidate.fingerprint !== warmFingerprint) {
-        warmCandidate = await prepareWarmCandidate(defender, bidAtlas, inspected, settings, hotWalletSecret, attemptDeps);
+        warmCandidate = await prepareWarmCandidate(defender, bidAtlas, inspected, fees, hotWalletSecret, attemptDeps);
         warmCandidate.fingerprint = warmFingerprint;
       }
       if (chainNow() < warmAtMs) continue;
@@ -765,7 +790,7 @@ export async function executeLcfsAttempt(
         ? calculateYajqCounterBid(yajqReferenceBid, inspected.plan.bidAtlas)
         : inspected.plan.bidAtlas;
       if (bidAtlas > entry.maximumReservationBidAtlas) continue;
-      candidate = await buildCandidate({ ...inspected, plan: { ...inspected.plan, bidAtlas } }, settings, hotWalletSecret, attemptDeps);
+      candidate = await buildCandidate({ ...inspected, plan: { ...inspected.plan, bidAtlas } }, fees, hotWalletSecret, attemptDeps);
     }
     } catch (error) {
       warmCandidate = null;
@@ -886,9 +911,9 @@ export async function createSenderTransactionPreparer(settings: AppSettings, hot
     const lifetimeMessage = setTransactionMessageLifetimeUsingBlockhash({
       blockhash: blockhash(lifetime.blockhash), lastValidBlockHeight: lifetime.lastValidBlockHeight,
     }, feePayerMessage);
-    return async (instructions: Instruction[]) => {
+    return async (instructions: Instruction[], fees = settings) => {
       const normalizedInstructions = normalizeInstructionSigners(instructions, signer);
-      const withInstructions = appendTransactionMessageInstructions([...lcfsFeeInstructions(settings, signer.address), ...normalizedInstructions], lifetimeMessage);
+      const withInstructions = appendTransactionMessageInstructions([...lcfsFeeInstructions(fees, signer.address), ...normalizedInstructions], lifetimeMessage);
       return {
         wire: getBase64EncodedWireTransaction(await signTransactionMessageWithSigners(withInstructions)),
         lastValidBlockHeight: lifetime.lastValidBlockHeight,

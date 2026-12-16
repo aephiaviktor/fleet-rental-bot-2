@@ -29,7 +29,7 @@ test('real preflight compiles the LCFS tip and priority fee, withholds simulatio
   const row = buildFleetTableRow(entry, mapContractSnapshot(snapshot), position);
   const dependencies = { loadSnapshot: async () => snapshot, build: async () => [rental] };
   const methods: string[] = [];
-  let walletBalance = 205_299;
+  let walletBalance = 10_299;
   let simulationError: unknown = { InsufficientFundsForRent: { account_index: 2 } };
   const initialFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
@@ -43,7 +43,7 @@ test('real preflight compiles the LCFS tip and priority fee, withholds simulatio
         const compiled = getCompiledTransactionMessageDecoder().decode(Buffer.from(request.params[0], 'base64'));
         const [price, tip] = compiled.instructions;
         assert.equal(Buffer.from(price.data!).readBigUInt64LE(1), 1000n);
-        assert.equal(Buffer.from(tip.data!).readBigUInt64LE(4), 200_000n);
+        assert.equal(Buffer.from(tip.data!).readBigUInt64LE(4), 5_000n);
         value = 5300;
         break;
       }
@@ -63,7 +63,7 @@ test('real preflight compiles the LCFS tip and priority fee, withholds simulatio
     const check = () => checkReservationPreflight(row, settings, new AbortController().signal, dependencies);
     const low = await check();
     assert.equal(low.status, 'low-sol');
-    assert.match(low.detail, /0\.0002053 SOL/);
+    assert.match(low.detail, /0\.0000103 SOL/);
     assert.ok(!methods.includes('simulateTransaction'));
     walletBalance++;
     assert.equal((await check()).status, 'low-sol');

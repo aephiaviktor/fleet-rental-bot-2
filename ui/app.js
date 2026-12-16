@@ -124,6 +124,8 @@ function hideAephiaGate(){const gate=$('aephia-access-gate'),shell=$('app-shell'
 function renderSenderSettings(settings) {
   $('settings-use-helius-sender').checked = settings.useHeliusSender;
   $('settings-transaction-priority-fee').value = settings.transactionPriorityFeeMicroLamports;
+  $('settings-adaptive-sender-max').checked = settings.adaptiveSenderMax;
+  $('settings-sender-max-tip').value = settings.senderMaxTipSol;
   $('settings-helius-sender-tip').value = settings.heliusSenderTipSol;
   $('settings-bonus-use-helius-sender').checked = settings.bonusSender.useHeliusSender;
   $('settings-bonus-transaction-priority-fee').value = settings.bonusSender.transactionPriorityFeeMicroLamports;
@@ -135,14 +137,27 @@ function updateSenderTipVisibility(prefix) {
   const tip = $(prefix + 'helius-sender-tip');
   tip.closest('label').hidden = !enabled;
   tip.disabled = !enabled;
+  if (prefix === 'settings-') {
+    const adaptive = $('settings-adaptive-sender-max');
+    const maxTip = $('settings-sender-max-tip');
+    adaptive.disabled = !enabled;
+    adaptive.closest('label').hidden = !enabled;
+    maxTip.disabled = !enabled || !adaptive.checked;
+    maxTip.closest('label').hidden = maxTip.disabled;
+  }
 }
 for (const prefix of ['settings-', 'settings-bonus-']) {
   $(prefix + 'use-helius-sender').onchange = () => updateSenderTipVisibility(prefix);
 }
+$('settings-adaptive-sender-max').onchange = () => updateSenderTipVisibility('settings-');
 function readSenderSettings(prefix, previous) {
   const useHeliusSender = $(prefix + 'use-helius-sender').checked;
   return {
     useHeliusSender,
+    ...(prefix === 'settings-' ? {
+      adaptiveSenderMax: $('settings-adaptive-sender-max').checked,
+      senderMaxTipSol: $('settings-sender-max-tip').disabled ? previous.senderMaxTipSol : Number($('settings-sender-max-tip').value),
+    } : {}),
     transactionPriorityFeeMicroLamports: Number($(prefix + 'transaction-priority-fee').value),
     heliusSenderTipSol: useHeliusSender ? Number($(prefix + 'helius-sender-tip').value) : previous.heliusSenderTipSol,
   };

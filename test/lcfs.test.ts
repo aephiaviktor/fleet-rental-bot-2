@@ -13,6 +13,7 @@ import {
   lcfsSchedule,
   normalizeInstructionSigners,
   planLcfsReservation,
+  lcfsSenderSettings,
 } from '../src/lcfs.js';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 import { parseWatchlist } from '../src/watchlist-store.js';
@@ -179,6 +180,11 @@ test('LCFS replaces a verified short Bonus reservation once and validates both c
   assert.equal(success.result.kind, 'submitted');
   assert.deepEqual(success.prepared, [['rebid', 3 * 86_400]]);
   assert.deepEqual(success.sent, ['replacement-wire']);
+  const warm = await run({
+    hasRecentOpponentBid: async () => true,
+    prepareTransaction: async (_, fees) => String(fees.heliusSenderTipSol),
+  });
+  assert.deepEqual(warm.sent, ['0.000005']);
   for (const options of [
     { bonusMaximumBidAtlas: 11 },
     { verifyShortBonusReservation: async () => false },
@@ -771,4 +777,50 @@ test('a transient counter-build failure preserves the primary result and retries
   assert.equal((await f.run()).kind, 'submitted');
   assert.equal(f.sent.length, 2);
   assert.ok(f.events.some(e => e.status === 'failed' && /Counter preparation/.test(e.detail)));
+});
+
+test('adaptive Sender Max uses a strict two-second threshold and respects fixed mode', () => {
+  const settings = { ...DEFAULT_SETTINGS, senderMaxTipSol: 0.002 };
+  assert.equal(lcfsSenderSettings(settings, 2000).heliusSenderTipSol, 0.000005);
+  assert.equal(lcfsSenderSettings(settings, 1999).heliusSenderTipSol, 0.002);
+  assert.equal(lcfsSenderSettings({ ...settings, adaptiveSenderMax: false }, 500).heliusSenderTipSol, 0.000005);
+});
+
+test('recent bids and warm-up wallets use standard tips until less than two seconds remain', async () => {
+  for (const [at, expected] of [[98_000, '0.000005'], [98_250, '0.001']] as const) {
+    const f = closingFixture({}, ['challenger']);
+    f.deps.prepareTransaction = async (_, fees) => String(fees.heliusSenderTipSol);
+    f.deps.prepareWarmTransaction = async input => String(input.settings.heliusSenderTipSol);
+    f.deps.fetchBundle = async () => {
+      if (f.sent.length === 1 && f.time() >= at) f.setDefender('challenger');
+      return { raw: {} as never, mapped: { ...f.live(), reservationCreatedAtMs: f.time() - 500 } };
+    };
+    await f.run();
+    assert.deepEqual(f.sent, [{ wire: '0.000005', at: 95_000 }, { wire: expected, at }]);
+  }
+});
+
+test('crossing T-2 during intent persistence switches to the pre-signed Max wire once', async () => {
+  const f = closingFixture();
+  const prepared: string[] = [];
+  const intents: string[] = [];
+  f.deps.prepareTransaction = async (_, fees) => {
+    prepared.push(String(fees.heliusSenderTipSol));
+    return String(fees.heliusSenderTipSol);
+  };
+  f.deps.recordIntent = async wire => {
+    assert.deepEqual(prepared, ['0.000005', '0.001']);
+    intents.push(wire);
+    f.setTime(98_001);
+  };
+  await f.run();
+  assert.deepEqual(intents, ['0.000005', '0.001']);
+  assert.deepEqual(f.sent, [{ wire: '0.001', at: 98_001 }]);
+});
+
+test('both conditional bids for a verified warm-up renter sign with Sender Max', async () => {
+  const f = pairFixture({ warmUpAddresses: [entry.contractAddress], recentRenter: entry.contractAddress });
+  f.deps.prepareTransaction = async (_, fees) => String(fees.heliusSenderTipSol);
+  await f.run();
+  assert.deepEqual(f.sent.map(x => x.wire), ['0.001', '0.001']);
 });

@@ -22,6 +22,8 @@ export interface AppSettings extends SenderSettings {
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
   lcfsLeadTimeSeconds: number;
+  adaptiveSenderMax: boolean;
+  senderMaxTipSol: number;
   bonusSender: SenderSettings;
   /** Retained only to migrate early 0.1.x settings; no longer shown in the UI. */
   walletAddress: string;
@@ -29,11 +31,13 @@ export interface AppSettings extends SenderSettings {
   challengerProfileAddress: string;
 }
 
-const MIN_HELIUS_TIP_SOL = 0.0002;
+const LEGACY_TIP_SOL = 0.0002;
+const MIN_HELIUS_TIP_SOL = 0.000005;
+export const SENDER_MAX_MINIMUM_SOL = 0.001;
 const DEFAULT_BONUS_SENDER: SenderSettings = {
   useHeliusSender: false,
   transactionPriorityFeeMicroLamports: 1_000,
-  heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
+  heliusSenderTipSol: LEGACY_TIP_SOL,
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -46,6 +50,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   rpcRequestsPerSecond: 10,
   refreshIntervalSeconds: 60,
   ...DEFAULT_BONUS_SENDER,
+  adaptiveSenderMax: true,
+  senderMaxTipSol: SENDER_MAX_MINIMUM_SOL,
+  heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
   useHeliusSender: true,
   lcfsLeadTimeSeconds: 5,
   bonusSender: DEFAULT_BONUS_SENDER,
@@ -66,8 +73,9 @@ function validateSenderSettings(value: unknown, defaults: SenderSettings, sectio
   }
   const useHeliusSender = candidate.useHeliusSender ?? defaults.useHeliusSender;
   if (typeof useHeliusSender !== 'boolean') throw new Error(`Use Helius Sender for ${section} must be a boolean`);
-  if (useHeliusSender && heliusSenderTipSol < MIN_HELIUS_TIP_SOL) {
-    throw new Error(`Helius Sender tip for ${section} must be at least ${MIN_HELIUS_TIP_SOL} SOL when enabled`);
+  const minimum = section === 'Bonus Strategy' ? LEGACY_TIP_SOL : MIN_HELIUS_TIP_SOL;
+  if (useHeliusSender && heliusSenderTipSol < minimum) {
+    throw new Error(`Helius Sender tip for ${section} must be at least ${minimum} SOL when enabled`);
   }
   return { useHeliusSender, transactionPriorityFeeMicroLamports, heliusSenderTipSol };
 }
@@ -118,9 +126,24 @@ export function validateSettings(value: unknown): AppSettings {
   }
   // Keep old files with a tip below the minimum loadable when they omit the legacy switch.
   const legacyTip = candidate.heliusSenderTipSol;
-  const fleetDefaults = typeof legacyTip === 'number' && legacyTip < MIN_HELIUS_TIP_SOL
+  const fleetDefaults = typeof legacyTip === 'number' && legacyTip < LEGACY_TIP_SOL
     ? { ...DEFAULT_SETTINGS, useHeliusSender: false } : DEFAULT_SETTINGS;
   const fleetSender = validateSenderSettings(candidate, fleetDefaults, 'Fleet Reservations');
+  const adaptiveSenderMax = candidate.adaptiveSenderMax ?? DEFAULT_SETTINGS.adaptiveSenderMax;
+  if (typeof adaptiveSenderMax !== 'boolean') throw new Error('Adaptive Sender Max must be a boolean');
+  let senderMaxTipSol = candidate.senderMaxTipSol ?? DEFAULT_SETTINGS.senderMaxTipSol;
+  if (candidate.adaptiveSenderMax === undefined && candidate.senderMaxTipSol === undefined) {
+    if (fleetSender.heliusSenderTipSol >= SENDER_MAX_MINIMUM_SOL) senderMaxTipSol = fleetSender.heliusSenderTipSol;
+    if (fleetSender.heliusSenderTipSol === LEGACY_TIP_SOL || fleetSender.heliusSenderTipSol >= SENDER_MAX_MINIMUM_SOL) {
+      fleetSender.heliusSenderTipSol = MIN_HELIUS_TIP_SOL;
+    }
+  }
+  if (!Number.isFinite(senderMaxTipSol) || senderMaxTipSol < SENDER_MAX_MINIMUM_SOL) {
+    throw new Error('Sender Max tip must be at least 0.001 SOL');
+  }
+  if (adaptiveSenderMax && fleetSender.useHeliusSender && Math.round(fleetSender.heliusSenderTipSol * 1e9) >= 1_000_000) {
+    throw new Error('Adaptive standard tip must be below 0.001 SOL');
+  }
   const bonusSender = validateSenderSettings(candidate.bonusSender ?? {}, DEFAULT_BONUS_SENDER, 'Bonus Strategy');
   const configuredLcfsLeadTimeSeconds = candidate.lcfsLeadTimeSeconds ?? 5;
   if (!Number.isInteger(configuredLcfsLeadTimeSeconds) || configuredLcfsLeadTimeSeconds < 0) {
@@ -138,6 +161,8 @@ export function validateSettings(value: unknown): AppSettings {
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
     ...fleetSender,
+    adaptiveSenderMax,
+    senderMaxTipSol,
     lcfsLeadTimeSeconds,
     bonusSender,
     walletAddress: walletAddress.trim() === '' ? '' : requireSolanaAddress(walletAddress, 'walletAddress'),

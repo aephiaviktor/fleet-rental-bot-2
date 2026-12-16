@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { address, createSolanaRpc, getBase64EncodedWireTransaction, type Instruction, type TransactionMessageBytesBase64 } from '@solana/kit';
-import { lcfsFeeInstructions, lcfsSchedule, lcfsTipLamports, planLcfsReservation } from './lcfs.js';
+import { lcfsSenderSettings, lcfsFeeInstructions, lcfsSchedule, lcfsTipLamports, planLcfsReservation } from './lcfs.js';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetTableRow } from './model.js';
 import { loadRawContractSnapshot, mapContractSnapshot } from './protocol-snapshot.js';
 import { withRpcDeadline } from './rpc-fetch-limiter.js';
@@ -92,7 +92,8 @@ export async function checkReservationPreflight(
   const built = await dependencies.build({ plan, walletAddress: wallet, challengerProfile: settings.playerProfile, rpcUrl: settings.rpcUrl, snapshot: raw });
   signal.throwIfAborted();
   if (!Array.isArray(built)) throw new Error('Reservation builder did not return instructions');
-  const instructions = [...lcfsFeeInstructions(settings, wallet), ...(built as Instruction[])];
+  const fees = lcfsSenderSettings(settings, plan.activeRentalEndsAtMs - Date.now());
+  const instructions = [...lcfsFeeInstructions(fees, wallet), ...(built as Instruction[])];
   const { value: lifetime } = await rpc.getLatestBlockhash({ commitment: 'confirmed' }).send({ abortSignal: signal });
   const transaction = compileUnsignedInstructions(instructions, wallet, lifetime);
   const message = Buffer.from(transaction.messageBytes).toString('base64') as TransactionMessageBytesBase64;
@@ -102,7 +103,7 @@ export async function checkReservationPreflight(
   ]);
   signal.throwIfAborted();
   if (balance !== null && fee !== null) {
-    const shortfall = solShortfall(balance, fee, lcfsTipLamports(settings));
+    const shortfall = solShortfall(balance, fee, lcfsTipLamports(fees));
     if (shortfall) return shortfall;
   }
   const wire = getBase64EncodedWireTransaction(transaction);
@@ -133,7 +134,7 @@ export function collectReservationPreflights(
     const plan = planLcfsReservation(entry, snapshot, position, nowMs);
     if (plan.kind !== 'ready' || plan.watchOnly) continue;
     const key = JSON.stringify([settings.rpcUrl, settings.walletAddress, settings.playerProfile, settings.transactionPriorityFeeMicroLamports,
-      settings.heliusSenderTipSol, entry.id, entry.contractAddress, entry.requestedDurationSeconds, entry.maximumRentalRateAtlasPerDay,
+      settings.heliusSenderTipSol, settings.senderMaxTipSol, settings.adaptiveSenderMax, entry.id, entry.contractAddress, entry.requestedDurationSeconds, entry.maximumRentalRateAtlasPerDay,
       entry.maximumReservationBidAtlas, contractKey(snapshot)]);
     candidates.push({ key, row });
     const result = cached.get(key);

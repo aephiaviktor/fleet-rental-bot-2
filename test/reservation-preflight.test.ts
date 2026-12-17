@@ -114,3 +114,13 @@ test('background preflight yields when a different fleet has an imminent LCFS at
     globalThis.fetch = initialFetch;
   }
 });
+
+test('distant preflight cache expires at six hours or the start of the final hour',async()=>{
+  const {nextPreflightAt}=await import('../src/reservation-preflight.js');
+  const hour=3600000, now=Date.now();
+  assert.equal(nextPreflightAt(now,now+24*hour,true),now+6*hour);
+  assert.equal(nextPreflightAt(now,now+24*hour,false),now+hour);
+  assert.equal(nextPreflightAt(now,now+hour+60000,true),now+60000);
+  assert.equal(nextPreflightAt(now,now+hour,true),now+600000);
+  assert.equal(nextPreflightAt(now,now+hour,false),now+120000);
+});

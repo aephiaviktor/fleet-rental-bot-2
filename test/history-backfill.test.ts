@@ -57,3 +57,57 @@ test('closed-rental rewards persist through backfill and subsequent account read
  const server=createServer(async(req,res)=>{let text='';for await(const c of req)text+=c;const q=JSON.parse(text);res.end(JSON.stringify({jsonrpc:'2.0',id:q.id,result:q.method==='getSignaturesForAddress'?[{signature:'close',err:null}]:tx}));});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
  try{await backfillRentals(file,'profile',[],`http://127.0.0.1:${(server.address() as any).port}`);const row=readRentalHistory(file,'profile')[0];assert.equal(row.pointsEarned,50);assert.equal(row.pointsSignature,'close');assert.equal(row.signature,'accept');}finally{await new Promise<void>(r=>server.close(()=>r()));rmSync(dir,{recursive:true,force:true});}
 });
+
+test('completed addresses wait a day after success while active, reused and newly ended addresses stay fresh', async t=>{
+ const {backfillRentals}=await import('../src/history-backfill.js');
+ const {readRentalHistory}=await import('../src/rental-history.js');
+ const {DatabaseSync}=await import('node:sqlite');
+ const {mkdtempSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'rpc-history-')),file=join(dir,'history.sqlite');
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const start=Date.now();
+ let now=start;
+ t.mock.method(Date,'now',()=>now);
+ readRentalHistory(file,'profile');
+ const add=(id:string,end:number)=>{
+  const db=new DatabaseSync(file);
+  const from=end-86400000;
+  db.prepare('INSERT INTO rental_history VALUES (?,?,?,?)').run('profile',id,from,
+   JSON.stringify({id,contract:'test',start:from,end,observedAt:start}));
+  db.close();
+ };
+ add('old',start-10000);
+ add('active',start+86400000);
+ add('reuse',start-10000);
+ let fail=false;
+ const calls:string[]=[];
+ t.mock.method(globalThis,'fetch',async (_url:string,init:RequestInit)=>{
+  const q=JSON.parse(String(init.body));
+  assert.equal(q.method,'getSignaturesForAddress');
+  calls.push(q.params[0]);
+  if(fail && q.params[0]==='old') throw Error('network');
+  return Response.json({jsonrpc:'2.0',id:q.id,result:[]});
+ });
+ const scan=async(force=false)=>{
+  calls.length=0;
+  await backfillRentals(file,'profile',[],'https://test.invalid',force);
+  return calls.sort();
+ };
+ assert.deepEqual(await scan(),['active','old','reuse']);
+ now+=900000;
+ assert.deepEqual(await scan(),['active']);
+ add('reuse',now+60000);
+ assert.deepEqual(await scan(),['active','reuse']);
+ now+=900000;
+ assert.deepEqual(await scan(),['active','reuse']);
+ assert.deepEqual(await scan(),['active']);
+ assert.deepEqual(await scan(true),['active','old','reuse']);
+ now+=86400000;
+ fail=true;
+ await assert.rejects(scan());
+ fail=false;
+ assert.ok((await scan()).includes('old'));
+ assert.deepEqual(await scan(),[]);
+});

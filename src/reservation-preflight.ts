@@ -14,7 +14,14 @@ const {
   SRSLY_ERROR__EXPIRED_BORROWER_STATE_REQUIRED,
 } = createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
 
-const CHECK_INTERVAL_MS = 10 * 60_000;
+const HOUR_MS = 60 * 60_000;
+export function nextPreflightAt(now: number, end: number | null, passed: boolean) {
+  // Expire the long cache at the start of the final hour, even between scheduled checks.
+  if (end != null && end - now > HOUR_MS) {
+    return Math.min(end - HOUR_MS, now + (passed ? 6 : 1) * HOUR_MS);
+  }
+  return now + (passed ? 10 * 60_000 : RETRY_INTERVAL_MS);
+}
 const RETRY_INTERVAL_MS = 2 * 60_000;
 const BACKGROUND_BUDGET_MS = 15_000;
 const QUIET_MARGIN_MS = 45_000;
@@ -152,7 +159,7 @@ export function collectReservationPreflights(
     .catch((): PreflightFinding => ({ status: 'unavailable', detail: signal.aborted
       ? 'Early LCFS simulation timed out. It will retry automatically.'
       : 'Early LCFS simulation could not complete. The RPC or account data may be unavailable.' }))
-    .then(finding => cached.set(next.key, { ...finding, expiresAtMs: Date.now() + (finding.status === 'passed' ? CHECK_INTERVAL_MS : RETRY_INTERVAL_MS) }))
+    .then(finding => cached.set(next.key, { ...finding, expiresAtMs: nextPreflightAt(Date.now(), next.row.snapshot.activeRentalEndsAtMs, finding.status === 'passed') }))
     .finally(() => { inFlight = false; });
   return results;
 }

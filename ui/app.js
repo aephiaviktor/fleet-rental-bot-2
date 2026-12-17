@@ -77,7 +77,7 @@ async function refreshFunding() {
     render();
     if (changedIds.length) await refresh(changedIds);
   } catch {} finally {
-    S.fundingTimer = setTimeout(() => void refreshFunding(), 30000);
+    S.fundingTimer = setTimeout(() => void refreshFunding(), 5 * 60_000);
   }
 }
 async function scheduleCachedRefreshes(){await Promise.all([...S.live.entries()].map(([id,result])=>scheduleEntryRefresh(id,result)))}
@@ -307,7 +307,7 @@ $('open-history').onclick = () => {
   renderHistoryColumns();
   void showRentalHistory();
 };
-$('refresh-history').onclick = () => void showRentalHistory();
+$('refresh-history').onclick = () => void showRentalHistory('full');
 $('open-reservations').onclick = () => { selectMainPanel('open-reservations'); render(); };
 $('open-earnings').onclick = () => { selectMainPanel('open-earnings'); void showAtlasEarnings(true, true); };
 $('refresh-earnings').onclick = () => void showAtlasEarnings();
@@ -315,7 +315,7 @@ $('refresh-earnings').onclick = () => void showAtlasEarnings();
 async function scheduleHistoryRefresh() {
   if ($('earnings-panel').hidden) await showRentalHistory();
   else await showAtlasEarnings();
-  setTimeout(() => void scheduleHistoryRefresh(), 300000);
+  setTimeout(() => void scheduleHistoryRefresh(), 15 * 60_000);
 }
 
 const historyColumnDefinitions=[['fleetName','Fleet / Contract'],['start','Started (UTC)'],['end','Ends (UTC)'],['status','Status'],['walletLabel','Rented by'],['allIn','All-in/d (ATLAS)'],['rentTotal','Rent total (ATLAS)'],['bid','Winning bid'],['currency','Currency'],['points','Points'],['signature','Transaction'],['pointsSignature','Reward transaction']];

@@ -1079,9 +1079,12 @@ const earningsRefreshes = new Map();
 function historyDatabasePath() {
   return path.join(app.getPath('userData'), 'rental-history.sqlite');
 }
-async function refreshStoredRentalHistory(settings, wallets) {
+const missingHistoryNames = new Map();
+async function refreshStoredRentalHistory(settings, wallets, forceCompleted = false) {
   const file = historyDatabasePath();
   const key = `${settings.playerProfile}:${settings.rpcUrl}`;
+  // Serialize a requested full scan behind any automatic incremental scan.
+  if (forceCompleted && historyRefreshes.has(key)) await historyRefreshes.get(key).catch(() => {});
   if (!historyRefreshes.has(key)) {
     const refresh = (async () => {
       const { discoverRentals, recordRentals } = await domainModule('rental-history');
@@ -1089,7 +1092,7 @@ async function refreshStoredRentalHistory(settings, wallets) {
       recordRentals(file, settings.playerProfile, rows);
       if (!wallets.length) throw new Error('Profile wallets unavailable; backfill deferred');
       const { backfillRentals } = await domainModule('history-backfill');
-      await backfillRentals(file, settings.playerProfile, wallets, settings.rpcUrl);
+      await backfillRentals(file, settings.playerProfile, wallets, settings.rpcUrl, forceCompleted);
     })().finally(() => { historyRefreshes.delete(key); });
     historyRefreshes.set(key, refresh);
   }
@@ -1107,22 +1110,30 @@ ipcMain.handle('history:load', async (_event, refresh = false) => {
     catch (e) { error = e.message; }
   }
   if (refresh && settings.playerProfile) {
-    try { await refreshStoredRentalHistory(settings, roles.addresses); }
+    try { await refreshStoredRentalHistory(settings, roles.addresses, refresh === 'full'); }
     catch (e) { error = e.message; }
   }
   const { loadCachedRows } = await domainModule('fleet-database');
   const names = new Map(loadCachedRows(sharedDatabasePath(), INSTANCE.instance)
     .map(item => [item.row.entry.contractAddress, item.row.snapshot.fleetName]));
   const historyRows=readRentalHistory(file, settings.playerProfile);
+  const attemptedNames = new Set();
   for(const row of historyRows){
     if(names.has(row.contract))continue;
     if(!historyFleetNames.has(row.contract)){
+      if (attemptedNames.has(row.contract)) continue;
+      attemptedNames.add(row.contract);
+      if (refresh !== 'full' && row.status === 'Completed' && missingHistoryNames.get(row.contract) > Date.now()) continue;
       try{
         const sdk=require('@sly-rentals/core');
         const fleetAddress=row.fleet || (await sdk.getContractSnapshot({contractAddress:row.contract,rpcUrl:settings.rpcUrl})).contract.data.fleet;
         const fleet=await sdk.fetchFleet(fleetAddress,settings.rpcUrl);
         historyFleetNames.set(row.contract,Buffer.from(fleet.fleetLabel).toString('utf8').replace(/\0/g,'').trim());
-      }catch{/* Deleted historical fleets fall back to the contract address. */}
+        missingHistoryNames.delete(row.contract);
+      } catch {
+        // Deleted historical fleets should not trigger fresh snapshot lookups every 15 minutes.
+        if (row.status === 'Completed') missingHistoryNames.set(row.contract, Date.now() + 86_400_000);
+      }
     }
     if(historyFleetNames.get(row.contract))names.set(row.contract,historyFleetNames.get(row.contract));
   }

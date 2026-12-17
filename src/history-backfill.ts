@@ -59,8 +59,8 @@ async function historyRpc(rpcUrl:string,method:string,params:unknown[]){
   const result=await response.json() as any;if(result.error)throw new Error(result.error.message);return result.result;
 }
 
-export async function backfillRentals(file:string,profile:string,wallets:string[],rpcUrl:string):Promise<void>{
- readRentalHistory(file,profile); // Initialize the per-instance database.
+export async function backfillRentals(file:string,profile:string,wallets:string[],rpcUrl:string,forceCompleted=false):Promise<void>{
+ const history=readRentalHistory(file,profile); // Initialize the per-instance database.
  const db=new DatabaseSync(file);
  db.exec('CREATE TABLE IF NOT EXISTS history_close_events(profile TEXT, signature TEXT, rental TEXT, at INTEGER, payload TEXT, PRIMARY KEY(profile,signature,rental))');
  db.exec('CREATE TABLE IF NOT EXISTS history_evidence(profile TEXT,signature TEXT,idx INTEGER,payload TEXT,PRIMARY KEY(profile,signature,idx))');
@@ -72,7 +72,23 @@ export async function backfillRentals(file:string,profile:string,wallets:string[
  const targets=new Map<string,string>();
  for(const wallet of new Set(wallets))targets.set(wallet,await sdk.deriveBorrowerState(wallet,NEXT_GEN_SRSLY_PROGRAM_ID));
  // A rental may be accepted by a keeper/other signer. Its own account is a reliable read-only history index.
- for(const row of readRentalHistory(file,profile))targets.set(`rental:${row.id}`,row.id);
+ // A rental address can be reused. Only throttle it if every known cycle has ended.
+ db.exec('CREATE TABLE IF NOT EXISTS completed_rental_scan(profile TEXT, rental TEXT, checked INTEGER, PRIMARY KEY(profile,rental))');
+ const lastScan=db.prepare('SELECT checked FROM completed_rental_scan WHERE profile=? AND rental=?');
+ const markScanned=db.prepare('INSERT OR REPLACE INTO completed_rental_scan VALUES(?,?,?)');
+ const now=Date.now();
+ const ends=new Map<string,number>();
+ for(const row of history) ends.set(row.id,Math.max(ends.get(row.id) ?? 0,row.end));
+ const completed=new Set<string>();
+ for(const [id,end] of ends){
+  const key='rental:'+id;
+  if(end<=now){
+   const checked=Number(lastScan.get(profile,id)?.checked);
+   if(!forceCompleted && checked>=end && checked<=now && now-checked<86_400_000)continue;
+   completed.add(key);
+  }
+  targets.set(key,id);
+ }
  for(const [wallet,pda] of targets){
   // Versioned cursors force one replay of transactions consumed by older decoders.
   const cursorKey=`events-v2:${wallet}`;
@@ -113,6 +129,7 @@ export async function backfillRentals(file:string,profile:string,wallets:string[
    applyBidEvidence(current,allEvidence,intents);
    for(const row of current)db.prepare('UPDATE rental_history SET payload=? WHERE profile=? AND id=? AND start=?').run(JSON.stringify(row),profile,row.id,row.start);
    if(signatures.length)db.prepare('INSERT INTO history_cursor VALUES (?,?,?) ON CONFLICT(profile,wallet) DO UPDATE SET signature=excluded.signature').run(profile,cursorKey,signatures[0].signature);
+   if(completed.has(wallet))markScanned.run(profile,pda,now);
    db.exec('COMMIT');
   }catch(e){db.exec('ROLLBACK');throw e;}
  }}finally{db.close();}

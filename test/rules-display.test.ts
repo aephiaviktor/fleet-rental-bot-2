@@ -107,3 +107,16 @@ test('Check flags Days outside the contract range and accepts both exact boundar
   assert.equal(warning(86400, { ...terms, maximumDurationSeconds: 0 }), null);
   assert.equal(warning(86400, null), null);
 });
+
+test('Check retains a live balance through the next refresh and expires it if the response is late', () => {
+  const { fundingIsFresh, fundingRefreshMs } = context.RulesDisplay;
+  const checked = 1_800_000_000_000;
+  assert.equal(fundingRefreshMs, 300_000);
+  for (const elapsed of [0, 60_001, 240_000, 300_000, 330_000]) {
+    assert.equal(fundingIsFresh(checked, checked + elapsed), true);
+  }
+  assert.equal(fundingIsFresh(checked, checked + 330_001), false);
+  for (const value of [undefined, null, NaN, Infinity, checked + 1]) {
+    assert.equal(fundingIsFresh(value, checked), false);
+  }
+});

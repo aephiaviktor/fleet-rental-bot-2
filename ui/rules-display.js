@@ -1,5 +1,12 @@
 /* Shared pure display helpers, also exercised by the Node regression tests. */
+const fundingRefreshMs = 5 * 60_000;
 globalThis.RulesDisplay = {
+  fundingRefreshMs,
+  fundingIsFresh(checkedAtMs, now = Date.now()) {
+    // The timer starts after the last request finishes. Allow the next response time to arrive.
+    const age = now - checkedAtMs;
+    return Number.isFinite(checkedAtMs) && age >= 0 && age <= fundingRefreshMs + 30_000;
+  },
   preflightLabel(status) {
     switch (status) {
       case 'low-sol': return 'Low SOL';

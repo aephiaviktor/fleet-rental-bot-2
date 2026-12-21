@@ -73,7 +73,7 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
   const info = (message: string) => { if (!stopped) report(online && !message.startsWith('Connected') ? 'Connected · ' + message : message); };
   const enabled = config.rules.filter(rule => rule.on);
   async function initialize() {
-    if (!settings.useSStrategy) return info('Off');
+    if (settings.sniperPaused) return info('Paused');
     if (!config.valuations.some(v => v.on) && !enabled.length) return info('No enabled rules');
     if (!wallet || !profile || !settings.hotWalletSecret) return info('Set a player profile and signing wallet');
     if (config.sender && !settings.heliusApiKey?.trim() && !(new URL(rpcUrl).hostname.endsWith('.helius-rpc.com') && new URL(rpcUrl).searchParams.get('api-key'))) return info('Add a Helius project key in Settings');

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defaults, firstMatch, validateStrategy, type Metrics, type Rule } from '../src/snipper-rules.js';
 import { claim, openStrategyStore, saveStrategy, strategyFor } from '../src/snipper-store.js';
-import { DEFAULT_SETTINGS } from '../src/settings-store.js';
+import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 import { shipCatalog, cacheShipCatalog, prepareAccept, empty, decodeRoster, type Config, type Contract } from '../src/snipper-sage.js';
 import { ATLAS_MINT } from '../src/funding.js';
 import { createSenderTransactionPreparer } from '../src/lcfs.js';
@@ -55,7 +55,9 @@ test('Valuation wins priority and its minimum does not restrict independent cust
 });
 
 test('Sniper Strategy defaults off, validates every daily cap and applies first matching rule', () => {
-  assert.equal(DEFAULT_SETTINGS.useSStrategy,false);
+  assert.equal(DEFAULT_SETTINGS.sniperPaused,false);
+  assert.equal(validateSettings({...DEFAULT_SETTINGS,useSStrategy:false}).sniperPaused,true);
+  assert.equal(validateSettings({...DEFAULT_SETTINGS,useSStrategy:true}).sniperPaused,false);
   assert.deepEqual(defaults, {maxCost:250000,maxRentals:3,sender:true,crew:true,rules:[],valuations:[]});
   assert.equal(firstMatch(validateStrategy(strategy),listing,fleet)?.days,24);
   assert.equal(firstMatch({...strategy,maxCost:6000},listing,fleet)?.days,2);
@@ -284,7 +286,7 @@ for (const mode of ['custom','valuation','both']) test('WebSocket rents once wit
     scanning=false;
     methods.length=0;
   }
-  const stop = startStrategy(file,{...DEFAULT_SETTINGS,useSStrategy:true,playerProfile:profile,walletAddress:wallet,
+  const stop = startStrategy(file,{...DEFAULT_SETTINGS,playerProfile:profile,walletAddress:wallet,
     hotWalletSecret:secret,heliusApiKey:'test',rpcUrl:'http://127.0.0.1:'+ws.address().port},()=>true,m=>messages.push(m));
   try {
     async function until(fn:()=>boolean) {
@@ -354,9 +356,11 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   };
   runInNewContext(readFileSync('ui/snipper.js','utf8'),context);
   runInNewContext('applySnipperSetting({})',context);
-  assert.ok($('open-snipper').hidden);
-  runInNewContext("applySnipperSetting({useSStrategy:true,playerProfile:'mock'})",context);
-  assert.equal($('open-snipper').hidden,false);
+  const html=readFileSync('ui/index.html','utf8');
+  assert.match(html,/<button id="open-snipper" class=/);
+  assert.doesNotMatch(html,/settings-snipper|Use S Strategy/);
+  runInNewContext("applySnipperSetting({playerProfile:'mock'})",context);
+  assert.ok(!$('open-snipper').hidden);
   await runInNewContext('editSnipper(false)',context);
   file=exportSniperRules({valuations:[valuation],rules:[imp]});
   await $('sniper-import').onclick!();

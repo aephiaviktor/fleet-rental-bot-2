@@ -11,7 +11,7 @@ export interface SenderSettings {
 export interface AppSettings extends SenderSettings {
   version: 1;
   aephiaApiKey: string;
-  /** Runtime only. The optional Sender override lives in OS secure storage. */
+  /** Runtime only. The optional Sender fallback key lives in OS secure storage. */
   heliusApiKey?: string;
   playerProfile: string;
   /** Legacy flag retained only for settings-file compatibility; the general limiter is no longer used. */
@@ -22,7 +22,7 @@ export interface AppSettings extends SenderSettings {
   /** Legacy fixed interval retained only for settings-file compatibility; adaptive scheduling is authoritative. */
   refreshIntervalSeconds: number;
   lcfsLeadTimeSeconds: number;
-  useSStrategy: boolean;
+  sniperPaused: boolean;
   adaptiveSenderMax: boolean;
   senderMaxTipSol: number;
   bonusSender: SenderSettings;
@@ -51,7 +51,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   rpcRequestsPerSecond: 10,
   refreshIntervalSeconds: 60,
   ...DEFAULT_BONUS_SENDER,
-  useSStrategy: false,
+  sniperPaused: false,
   adaptiveSenderMax: true,
   senderMaxTipSol: SENDER_MAX_MINIMUM_SOL,
   heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
@@ -84,7 +84,7 @@ function validateSenderSettings(value: unknown, defaults: SenderSettings, sectio
 
 export function validateSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) throw new Error('Settings must be an object');
-  const candidate = value as Partial<AppSettings> & { usturPlayerProfile?: unknown };
+  const candidate = value as Partial<AppSettings> & { useSStrategy?: boolean; usturPlayerProfile?: unknown };
   if (candidate.version !== 1) throw new Error('Unsupported settings version');
   if (typeof candidate.rpcUrl !== 'string') throw new Error('RPC URL is required');
   let url: URL;
@@ -163,7 +163,8 @@ export function validateSettings(value: unknown): AppSettings {
     rpcRequestsPerSecond,
     refreshIntervalSeconds: refreshIntervalSeconds!,
     ...fleetSender,
-    useSStrategy: candidate.useSStrategy === true,
+    // Do not arm formerly disabled rules when upgrading.
+    sniperPaused: candidate.sniperPaused === true || candidate.useSStrategy === false,
     adaptiveSenderMax,
     senderMaxTipSol,
     lcfsLeadTimeSeconds,

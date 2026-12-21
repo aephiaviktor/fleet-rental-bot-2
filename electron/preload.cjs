@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld('fleetRentalBot', {
   verifyAephiaApiKey: (apiKey) => ipcRenderer.invoke('access:unlock', apiKey),
   loadWatchlist: () => ipcRenderer.invoke('watchlist:load'),
   saveWatchlist: (document) => ipcRenderer.invoke('watchlist:save', document),
+  checkSender: () => ipcRenderer.invoke('sender:check'),
+  onSenderUnauthorized: callback => ipcRenderer.on('sender:unauthorized', () => callback()),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   removeHotWallet: () => ipcRenderer.invoke('settings:remove-hot-wallet'),

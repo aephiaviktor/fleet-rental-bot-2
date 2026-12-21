@@ -929,7 +929,7 @@ type SenderConfig = Pick<AppSettings, 'rpcUrl' | 'heliusApiKey' | 'heliusSenderT
 function heliusSenderUrl(settings: SenderConfig): URL {
   const rpc = new URL(settings.rpcUrl);
   const heliusRpc = rpc.protocol === 'https:' && rpc.hostname.endsWith('.helius-rpc.com');
-  const key = settings.heliusApiKey?.trim() || (heliusRpc && rpc.searchParams.get('api-key')?.trim());
+  const key = (heliusRpc && rpc.searchParams.get('api-key')?.trim()) || settings.heliusApiKey?.trim();
   if (!key) throw new Error('Helius Sender requires a Helius project API key in Settings');
   const url = new URL(HELIUS_SENDER_ENDPOINT);
   url.searchParams.set('api-key', key);
@@ -937,18 +937,54 @@ function heliusSenderUrl(settings: SenderConfig): URL {
   return url;
 }
 
+export type SenderStatus = 'authorized' | 'missing' | 'unauthorized' | 'unavailable';
+let notifyUnauthorized: (() => void) | undefined;
+
+export function onSenderUnauthorized(listener?: () => void) {
+  notifyUnauthorized = listener;
+}
+
+// Check the same gateway and credentials as submission without signing or sending a transaction.
+export async function checkSenderAccess(settings: SenderConfig): Promise<SenderStatus> {
+  let url: URL;
+  try { url = heliusSenderUrl(settings); } catch { return 'missing'; }
+  try {
+    const response = await fetch(url, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth', params: [] }),
+    });
+    if (response.status === 401 || response.status === 403) return 'unauthorized';
+    return response.ok && (await response.json()).result === 'ok' ? 'authorized' : 'unavailable';
+  } catch { return 'unavailable'; }
+}
+
 export async function submitPreparedToHelius(wireTransaction: string, settings: SenderConfig, signal?: AbortSignal): Promise<string> {
   const url = heliusSenderUrl(settings);
-  const response = await fetch(url, {
-    redirect: 'error',
-    method: 'POST',
-    signal,
+  const request: RequestInit = {
+    redirect: 'error', method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       jsonrpc: '2.0', id: Date.now().toString(), method: 'sendTransaction',
       params: [wireTransaction, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }],
     }),
-  });
+  };
+  const response = await fetch(url, request);
+  if (response.status === 401) {
+    // Definitive rejection. Preserve the signature, fees and original deadline across both routes.
+    try { notifyUnauthorized?.(); } catch { /* Reporting cannot prevent submission. */ }
+    signal?.throwIfAborted();
+    try {
+      const direct = await fetch(settings.rpcUrl, request);
+      if (!direct.ok) throw new Error();
+      const reply = await direct.json();
+      if (reply?.error || typeof reply?.result !== 'string' || !reply.result) throw new Error();
+      return reply.result;
+    } catch {
+      // Never include provider responses or RPC URLs containing credentials.
+      throw new Error('Helius Sender HTTP 401 · Direct RPC fallback did not return a signature');
+    }
+  }
   const body = await response.text();
   const failure = (message: string) => {
     const key = url.searchParams.get('api-key')!;

@@ -43,10 +43,7 @@ function activation(rule,label) {
 let snipperRequest = 0;
 const snipperApi = window.fleetRentalBot;
 function applySnipperSetting(settings) {
-  const enabled = !!settings.useSStrategy;
-  $('settings-snipper').checked = enabled;
-  $('open-snipper').hidden = !enabled;
-  if (!enabled || snipperData?.profile !== settings.playerProfile) {
+  if (snipperData?.profile !== settings.playerProfile) {
     snipperRequest++;
     snipperData = null;
     if (activeNav === 'open-snipper') selectMainPanel('open-reservations');

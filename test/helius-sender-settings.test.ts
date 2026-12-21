@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { address } from '@solana/kit';
-import { lcfsFeeInstructions, submitPreparedTransaction } from '../src/lcfs.js';
+import { lcfsFeeInstructions, submitPreparedTransaction, submitPreparedToHelius, checkSenderAccess, onSenderUnauthorized } from '../src/lcfs.js';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 
 test('Helius Sender defaults on for Fleet Reservations and off for Bonus Strategy', () => {
@@ -82,7 +82,18 @@ test('Settings UI exposes independent sender controls in the two strategy sectio
     return controls.get(id)!;
   };
   const source = renderer.slice(renderer.indexOf('function renderSenderSettings('), renderer.indexOf('async function bootUnlocked('));
-  const settingsUi = runInNewContext(`${source}\n({ renderSenderSettings, readSenderSettings });`, { $: control });
+  let rejection!: () => void;
+  const window = { fleetRentalBot: {
+    onSenderUnauthorized(callback: () => void) { rejection = callback; },
+    checkSender: async () => 'authorized',
+  } };
+  const settingsUi = runInNewContext(`${source}\n({ renderSenderSettings, readSenderSettings, checkSenderAccess });`, { $: control, window });
+  await settingsUi.checkSenderAccess();
+  const status = control('sender-access') as unknown as { className:string; textContent:string };
+  assert.equal(status.className,'funding-ready');
+  rejection();
+  assert.equal(status.className,'check-error');
+  assert.match(status.textContent,/rejected/);
   settingsUi.renderSenderSettings(DEFAULT_SETTINGS);
   const adaptive = control('settings-adaptive-sender-max');
   const maxTip = control('settings-sender-max-tip');
@@ -153,4 +164,59 @@ test('Sender reuses only Helius RPC keys and reports gateway failures without ex
     assert.equal(calls, 1);
     assert.equal(validateSettings({ ...settings, heliusApiKey: 'override' }).heliusApiKey, undefined);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Sender probe uses Helius RPC key first and only performs a health read', async t => {
+  const settings = { ...DEFAULT_SETTINGS, rpcUrl:'https://mainnet.helius-rpc.com/?api-key=url-key', heliusApiKey:'stored' };
+  const keys: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
+    keys.push(new URL(input).searchParams.get('api-key')!);
+    assert.equal(JSON.parse(String(init.body)).method, 'getHealth');
+    if (keys.length === 2) return new Response('Unauthorized', {status:401});
+    if (keys.length === 3) throw new Error('offline');
+    return Response.json({ result: 'ok' });
+  });
+  assert.equal(await checkSenderAccess(settings), 'authorized');
+  assert.equal(await checkSenderAccess({...settings,rpcUrl:'https://other.invalid/?api-key=third-party'}), 'unauthorized');
+  assert.equal(await checkSenderAccess(settings), 'unavailable');
+  assert.equal(await checkSenderAccess(DEFAULT_SETTINGS), 'missing');
+  assert.deepEqual(keys,['url-key','stored','url-key']);
+});
+
+test('Sender 401 immediately retries the identical signed transaction via RPC once within the same deadline', async t => {
+  const settings = { ...DEFAULT_SETTINGS, rpcUrl:'https://mainnet.helius-rpc.com/?api-key=active', heliusApiKey:'old' };
+  const calls: string[] = [];
+  const signal = AbortSignal.timeout(5000);
+  let body: unknown;
+  let warnings = 0;
+  onSenderUnauthorized(() => warnings++);
+  t.after(() => onSenderUnauthorized());
+  t.mock.method(globalThis, 'fetch', async (input: URL|string, init: RequestInit) => {
+    calls.push(String(input));
+    assert.equal(init.signal, signal);
+    if (calls.length === 1) {
+      body = init.body;
+      return new Response('Unauthorized', {status:401});
+    }
+    assert.equal(init.body,body);
+    assert.equal(JSON.parse(String(body)).params[0],'AA==');
+    return Response.json({result:'1'.repeat(64)});
+  });
+  assert.equal(await submitPreparedToHelius('AA==',settings,signal),'1'.repeat(64));
+  assert.deepEqual(calls,['https://beta.helius-rpc.com/fast?api-key=active&swqos_only=true',settings.rpcUrl]);
+  assert.equal(warnings,1);
+});
+
+test('Sender fallback respects expiry and never loops or exposes RPC failures', async t => {
+  const settings = {...DEFAULT_SETTINGS,heliusApiKey:'example'};
+  const controller = new AbortController();
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) controller.abort();
+    return new Response('secret',{status:401});
+  });
+  await assert.rejects(submitPreparedToHelius('AA==',settings,controller.signal),{name:'AbortError'});
+  assert.equal(calls,1);
+  await assert.rejects(submitPreparedToHelius('AA==',settings),/HTTP 401 · Direct RPC fallback did not return a signature$/);
+  assert.equal(calls,3);
 });

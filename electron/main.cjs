@@ -795,7 +795,7 @@ function refreshSnipper() {
   const generation = strategyGeneration;
   void (async () => {
     const settings = await loadRuntimeSettings();
-    if (!settings.useSStrategy || !mainWindow || generation !== strategyGeneration) return;
+    if (settings.sniperPaused || !settings.playerProfile || !mainWindow || generation !== strategyGeneration) return;
     const [{ startStrategy }, { isFreshValidAephiaAccess }] = await Promise.all([
       domainModule('snipper'), domainModule('aephia-access'),
     ]);
@@ -844,12 +844,18 @@ for (const action of ['load', 'check', 'save', 'status']) {
     const [{preferences}, {ruleChecker}, {loadSettings}] = await Promise.all([
       domainModule('snipper'), domainModule('snipper-check'), domainModule('settings-store'),
     ]);
-    const { useSStrategy, playerProfile, rpcUrl, walletAddress } = await loadSettings(settingsPath());
-    if (!useSStrategy || !playerProfile) throw new Error('Enable Use S Strategy and select a profile');
+    const savedSettings = await loadSettings(settingsPath());
+    const { sniperPaused, playerProfile, rpcUrl, walletAddress } = savedSettings;
+    if (!playerProfile) throw new Error('Select a player profile in Settings');
     if (action !== 'load' && (profile !== playerProfile || !config)) throw new Error('Reload rules for this profile');
     const context = { playerProfile, rpcUrl, walletAddress };
     if (action === 'check') return ruleChecker.check(context, config);
     let result = preferences(sharedDatabasePath(), playerProfile);
+    if (sniperPaused) {
+      // Only change the editor copy until this instance explicitly saves checked rules.
+      for (const rule of [...result.config.valuations, ...result.config.rules]) rule.on = false;
+      snipperMessage = 'No enabled rules';
+    }
     if (action === 'save') {
       const checked = ruleChecker.authorize(context, result.config, config);
       const activeRules = value => JSON.stringify({ ...value,
@@ -857,7 +863,11 @@ for (const action of ['load', 'check', 'save', 'status']) {
       const restart = activeRules(result.config) !== activeRules(checked);
       result = preferences(sharedDatabasePath(), profile, checked);
       ruleChecker.reset();
-      if (restart) refreshSnipper();
+      if (sniperPaused) {
+        const { saveSettings } = await domainModule('settings-store');
+        await saveSettings(settingsPath(), { ...savedSettings, sniperPaused: false });
+      }
+      if (restart || sniperPaused) refreshSnipper();
     }
     return { ...result, message: snipperMessage };
   });
@@ -959,12 +969,22 @@ ipcMain.handle('bonus:save', async (event, profile, configuration) => {
   return saved;
 });
 
+ipcMain.handle('sender:check', async event => {
+  requireTrustedUpdaterRenderer(event);
+  await requireAephiaAccess();
+  const { checkSenderAccess, onSenderUnauthorized } = await domainModule('lcfs');
+  onSenderUnauthorized(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sender:unauthorized');
+  });
+  return checkSenderAccess(await loadSettingsWithSecrets());
+});
+
 ipcMain.handle('settings:load', async () => {
   await requireAephiaAccess();
   const [{ getRpcRequestsPerSecond }, settings] = await Promise.all([
     domainModule('fleet-database'), loadSettingsWithSecrets(),
   ]);
-  if (settings.useSStrategy && !stopStrategy) refreshSnipper();
+  if (!settings.sniperPaused && !stopStrategy) refreshSnipper();
   return {
     ...settings,
     useRpcLimiter: false,
@@ -996,7 +1016,7 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   if (replacementKey) replacements.aephiaApiKey = replacementKey;
   if (senderKey || settings?.clearHeliusApiKey) replacements.heliusApiKey = senderKey;
   if (replacementWallet) replacements.hotWalletSecret = replacementWallet;
-  const nextSettings = validateSettings({ ...current, ...settings, aephiaApiKey: '',
+  const nextSettings = validateSettings({ ...current, ...settings, sniperPaused: current.sniperPaused, aephiaApiKey: '',
     walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress });
   stopSnipper();
   if (Object.keys(replacements).length) await writeSecureValues(replacements);

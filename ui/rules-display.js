@@ -2,6 +2,18 @@
 const fundingRefreshMs = 5 * 60_000;
 globalThis.RulesDisplay = {
   fundingRefreshMs,
+  // Solana addresses encode exactly 32 bytes. Keep partial edits out of batch saves.
+  validContractAddress(value) {
+    if (value.length < 32 || value.length > 44) return false;
+    let number = 0n;
+    for (const char of value) {
+      const digit = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.indexOf(char);
+      if (digit < 0) return false;
+      number = number * 58n + BigInt(digit);
+    }
+    const zeros = value.match(/^1*/)[0].length;
+    return zeros + (number ? Math.ceil(number.toString(2).length / 8) : 0) === 32;
+  },
   fundingIsFresh(checkedAtMs, now = Date.now()) {
     // The timer starts after the last request finishes. Allow the next response time to arrive.
     const age = now - checkedAtMs;

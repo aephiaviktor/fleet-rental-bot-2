@@ -135,3 +135,6 @@
 #snipper-preview table{width:100%;border-collapse:collapse;white-space:nowrap}
 #snipper-preview :is(th,td){padding:6px 10px;text-align:right;border-bottom:1px solid var(--border)}
 #snipper-preview :is(th,td):nth-child(-n+2){text-align:left}
+
+.rules-table input.contract[aria-invalid="true"] { border-color: var(--danger); outline: 1px solid var(--danger); }
+.rules-table .contract-warning { color: var(--danger); max-width: 22rem; white-space: normal; overflow-wrap: anywhere; margin-top: 4px; }

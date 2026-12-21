@@ -7,8 +7,81 @@ const baseColumns=[{id:'enabled',short:'On',full:'Enabled'},{id:'label',short:'F
 const tableColumnOrder=['enabled','label','contractAddress','requestedDuration','estimatedNetValueAtlas','maximumRentalRate','maximumReservationBid','funding','canSafelyOperate','comment','endingIn','allowedDays','cancelDelay','lcfs','rentalRate','rentalCost','reservationBid','reservationCurrency','positionStatus','minimumTakeoverBid','reservationPremiumPerDay','allInCostPerDay','defenderPrincipalRefund','ownerPremiumShareIfOutbidNow','atlasLocked','holdingFraction','bonusIfOutbidNow','estimatedPointsPerDay','estimatedPoints'];
 function positionStatusValue(status,defender){if(!defender)return 'NO BID';return status==='defending'?'OURS — HOLDING':status==='unknown'?'UNKNOWN — BIDDING':'OTHER — BIDDING'}
 function endingInValue(endsAtMs){if(endsAtMs==null)return '—';const hours=Math.max(0,Math.ceil((endsAtMs-Date.now())/3600000));return `${Math.floor(hours/24)}d ${hours%24}h`}function liveValue(e,id){const r=S.live.get(e.id);if(r&&!r.ok)return '—';const row=r?.row,s=row?.snapshot,p=row?.position;return({endingIn:endingInValue(s?.activeRentalEndsAtMs),allowedDays:RulesDisplay.allowedDays(s),cancelDelay:RulesDisplay.cancelDelay(s?.cancelDelaySeconds),rentalRate:s?n(s.rentalRateAtlasPerDay):'—',rentalCost:row?n(row.rentalCostAtlas):'—',reservationBid:s?.reservationCurrency==='POINTS'?n(s.reservationBidPoints):s?.reservationBidAtlas==null?'—':n(s.reservationBidAtlas),reservationCurrency:RulesDisplay.reservationCurrency(s),minimumTakeoverBid:s?n(RulesDisplay.nextBid(s.currentMinimumBidAtlas??s.minimumTakeoverBidAtlas)):'—',reservationPremiumPerDay:row?.reservationPremiumPerDayAtlas==null?'—':n(row.reservationPremiumPerDayAtlas),allInCostPerDay:row?.allInCostPerDayAtlas==null?'—':n(row.allInCostPerDayAtlas),defenderPrincipalRefund:row?.defenderPrincipalRefundAtlas==null?'—':n(row.defenderPrincipalRefundAtlas),ownerPremiumShareIfOutbidNow:row?.ownerPremiumShareIfOutbidNowAtlas==null?'—':n(row.ownerPremiumShareIfOutbidNowAtlas),atlasLocked:p?n(p.atlasLocked):'—',holdingFraction:row?.holdingFraction==null?'—':n(row.holdingFraction*100,1),bonusIfOutbidNow:row?.bonusIfOutbidNowAtlas==null?'—':n(row.bonusIfOutbidNowAtlas),estimatedPointsPerDay:s?n(s.effectivePointsPerDay):'—',estimatedPoints:row?n(row.estimatedPoints):'—',positionStatus:p?positionStatusValue(p.status,s?.reservationDefender):'—'})[id]??'—'}
-function editableCell(entry,field,type='text',value=entry[field],cls=''){const td=el('td');const x=input(type,value,field,cls);if(type==='checkbox'){x.checked=Boolean(value);x.value=''}x.addEventListener('change',async()=>{entry[field]=type==='checkbox'?x.checked:type==='number'?(x.value===''?null:Number(x.value)):x.value.trim();try{await save();if(['contractAddress','maximumReservationBidAtlas','maximumRentalRateAtlasPerDay','lcfs','enabled'].includes(field))await refresh([entry.id])}catch{}});td.append(x);return td}function fleetNameCell(entry){const result=S.live.get(entry.id);return el('td',result?.ok?(result.row.snapshot.fleetName||'Unnamed fleet'):'Resolved from chain','fleet-name')}function durationCell(entry){const td=el('td'),x=input('number',entry.requestedDurationSeconds/86400,'requestedDurationDays','small');x.min='0.0416667';x.max='93';x.step='0.0416667';x.addEventListener('change',()=>{entry.requestedDurationSeconds=Number(x.value)*86400;render();void save().then(()=>refresh([entry.id]))});td.append(x);return td}
-function baseCell(entry,id){const cells={enabled:()=>editableCell(entry,'enabled','checkbox'),label:()=>fleetNameCell(entry),contractAddress:()=>editableCell(entry,'contractAddress','text',entry.contractAddress,'contract'),requestedDuration:()=>durationCell(entry),estimatedNetValueAtlas:()=>editableCell(entry,'estimatedNetValueAtlas','number',entry.estimatedNetValueAtlas,'small'),maximumRentalRate:()=>editableCell(entry,'maximumRentalRateAtlasPerDay','number',entry.maximumRentalRateAtlasPerDay,'small'),maximumReservationBid:()=>editableCell(entry,'maximumReservationBidAtlas','number',entry.maximumReservationBidAtlas,'small'),canSafelyOperate:()=>editableCell(entry,'canSafelyOperate','checkbox'),comment:()=>editableCell(entry,'comment','text',entry.comment,'comment'),lcfs:()=>editableCell(entry,'lcfs','checkbox')};const cell=cells[id]?.();if(!cell)return null;const column=baseColumns.find(c=>c.id===id),field=cell.querySelector('input'),value=field?(field.type==='checkbox'?(field.checked?'Yes':'No'):field.value):(cell.textContent||'—');cell.title=`${column?.full??id}: ${value||'—'}`;return cell}
+// Rejected input stays out of the watchlist. Never replace an active contract
+// or copy an edited row's LCFS settings onto another fleet with the same address.
+const rejectedContracts = new WeakMap();
+
+function contractCell(entry) {
+  const td = el('td');
+  const rejected = rejectedContracts.get(entry);
+  const x = input('text', entry.contractAddress || rejected || '', 'contractAddress', 'contract');
+  const notice = el('div', '', 'contract-warning');
+  notice.setAttribute('role', 'alert');
+
+  function warn(candidate) {
+    const conflict = S.document.entries.find(other => other !== entry && candidate && other.contractAddress === candidate);
+    let issue = '';
+    if (conflict) {
+      const fleet = S.live.get(conflict.id)?.row?.snapshot?.fleetName || conflict.label;
+      const row = RulesDisplay.sorted(S.document.entries, S.live).indexOf(conflict) + 1;
+      issue = fleet ? `Duplicate of ${fleet} (row ${row}).` : `Duplicate of row ${row}.`;
+    } else if (!RulesDisplay.validContractAddress(candidate)) {
+      issue = 'Enter a valid Solana address.';
+    }
+    const action = entry.contractAddress ? 'Original contract kept.' : 'Row not saved.';
+    notice.textContent = issue ? issue + ' ' + action : '';
+    notice.hidden = !issue;
+    x.setAttribute('aria-invalid', String(Boolean(issue)));
+    return Boolean(issue);
+  }
+
+  if (rejected && !warn(rejected)) {
+    // Removing the original must never automatically arm the rejected duplicate.
+    rejectedContracts.delete(entry);
+    x.value = entry.contractAddress;
+  } else if (!rejected) notice.hidden = true;
+
+  x.addEventListener('input', () => warn(x.value.trim()));
+  x.addEventListener('change', async () => {
+    const address = x.value.trim();
+    if (warn(address)) {
+      rejectedContracts.set(entry, address);
+      x.value = entry.contractAddress || address;
+      return;
+    }
+    rejectedContracts.delete(entry);
+    x.value = address;
+    if (address === entry.contractAddress) return;
+    entry.contractAddress = address;
+    S.live.delete(entry.id);
+    clearTimeout(S.timers.get(entry.id));
+    await saveAndRefresh(entry);
+  });
+  td.append(x, notice);
+  return td;
+}
+
+async function saveAndRefresh(entry, reload = true) {
+  if (!entry.contractAddress) return;
+  const address = entry.contractAddress;
+  if (await save() && reload && entry.contractAddress === address && S.document.entries.includes(entry)) {
+    await refresh([entry.id]).catch(() => scheduleEntryRefresh(entry.id));
+  }
+}
+
+function editableCell(entry,field,type='text',value=entry[field],cls='') {
+  const td=el('td');
+  const x=input(type,value,field,cls);
+  if(type==='checkbox'){x.checked=Boolean(value);x.value=''}
+  x.addEventListener('change',async()=>{
+    entry[field]=type==='checkbox'?x.checked:type==='number'?(x.value===''?null:Number(x.value)):x.value.trim();
+    await saveAndRefresh(entry, ['maximumReservationBidAtlas','maximumRentalRateAtlasPerDay','lcfs','enabled'].includes(field));
+  });
+  td.append(x);
+  return td;
+}
+function fleetNameCell(entry){const result=S.live.get(entry.id);return el('td',result?.ok?(result.row.snapshot.fleetName||'Unnamed fleet'):'Resolved from chain','fleet-name')}function durationCell(entry){const td=el('td'),x=input('number',entry.requestedDurationSeconds/86400,'requestedDurationDays','small');x.min='0.0416667';x.max='93';x.step='0.0416667';x.addEventListener('change',()=>{entry.requestedDurationSeconds=Number(x.value)*86400;render();void saveAndRefresh(entry)});td.append(x);return td}
+function baseCell(entry,id){const cells={enabled:()=>editableCell(entry,'enabled','checkbox'),label:()=>fleetNameCell(entry),contractAddress:()=>contractCell(entry),requestedDuration:()=>durationCell(entry),estimatedNetValueAtlas:()=>editableCell(entry,'estimatedNetValueAtlas','number',entry.estimatedNetValueAtlas,'small'),maximumRentalRate:()=>editableCell(entry,'maximumRentalRateAtlasPerDay','number',entry.maximumRentalRateAtlasPerDay,'small'),maximumReservationBid:()=>editableCell(entry,'maximumReservationBidAtlas','number',entry.maximumReservationBidAtlas,'small'),canSafelyOperate:()=>editableCell(entry,'canSafelyOperate','checkbox'),comment:()=>editableCell(entry,'comment','text',entry.comment,'comment'),lcfs:()=>editableCell(entry,'lcfs','checkbox')};const cell=cells[id]?.();if(!cell)return null;const column=baseColumns.find(c=>c.id===id),field=cell.querySelector('input'),value=field?(field.type==='checkbox'?(field.checked?'Yes':'No'):field.value):(cell.textContent||'—');cell.title=`${column?.full??id}: ${value||'—'}`;return cell}
 function fundingValue(entry){const result=S.live.get(entry.id),row=result?.row,f=row?.funding;if(!result?.ok||result.source!=='live'||!f||!RulesDisplay.fundingIsFresh(f.checkedAtMs)||row.entry.contractAddress!==entry.contractAddress||row.entry.requestedDurationSeconds!==entry.requestedDurationSeconds||row.entry.lcfs!==entry.lcfs||row.entry.maximumReservationBidAtlas!==entry.maximumReservationBidAtlas||row.entry.maximumRentalRateAtlasPerDay!==entry.maximumRentalRateAtlasPerDay)return null;return f}
 function checkCell(entry) {
   const result = S.live.get(entry.id);
@@ -40,8 +113,26 @@ function checkCell(entry) {
   return cell;
 }
 function liveCell(entry,id){if(id==='funding')return checkCell(entry);const value=liveValue(entry,id),column=S.columns.find(x=>x.id===id),td=el('td',value,'live');if(id==='positionStatus'){const status=S.live.get(entry.id)?.row?.position?.status;td.classList.add('our-bid',status==='defending'?'ours':status==='unknown'?'unknown':'other');td.title=status==='unknown'?'Profile ownership could not be verified; acquisition-first fallback active':`${column?.label??id}: ${value}`}else td.title=id==='atlasLocked'?`Bid + rent escrow: ${value}`:id==='endingIn'?RulesDisplay.utc(S.live.get(entry.id)?.row?.snapshot?.activeRentalEndsAtMs):`${column?.label??id}: ${value}`;return td}
-function cacheAge(fetchedAtMs){const minutes=Math.max(0,Math.floor((Date.now()-fetchedAtMs)/60000));if(minutes<60)return `${minutes}m`;const hours=Math.floor(minutes/60);if(hours<24)return `${hours}h ${minutes%60}m`;return `${Math.floor(hours/24)}d ${hours%24}h`}function render(){if($('rental-rules-body').contains(document.activeElement)&&document.activeElement?.tagName==='INPUT'){S.renderPending=true;return}S.renderPending=false;const head=$('table-head'),body=$('rental-rules-body');head.replaceChildren();const visible=tableColumnOrder.filter(id=>S.document.visibleColumns.includes(id));for(const id of visible){const base=baseColumns.find(c=>c.id===id),column=S.columns.find(c=>c.id===id),th=el('th',base?.short??compactLabels[id]??column?.label??id);th.title=id==='atlasLocked'?'Bid + rent escrow':base?.full??column?.label??id;head.append(th)}head.append(el('th',''));body.replaceChildren();for(const entry of RulesDisplay.sorted(S.document.entries,S.live)){const tr=el('tr');for(const id of visible)tr.append(baseCell(entry,id)??liveCell(entry,id));const actions=el('td');const review=el('button','Review');review.onclick=()=>openReview(entry);const remove=el('button','Remove');remove.onclick=async()=>{S.document.entries=S.document.entries.filter(x=>x.id!==entry.id);await save();render()};actions.append(review,remove);tr.append(actions);const res=S.live.get(entry.id),index=visible.indexOf('contractAddress'),statusCell=tr.children[index>=0?index:0]??actions;if(res&&!res.ok)statusCell.append(el('div',res.error,'row-error'));else if(res?.source==='cache')statusCell.append(el('div',`Cached — ${cacheAge(res.fetchedAtMs)} old${res.error?`: ${res.error}`:''}`,'row-error'));body.append(tr)}$('table-footer').colSpan=visible.length+1;summary();applySensitiveVisibility()}
-async function save(){ $('save-state').textContent='Saving…';try{await window.fleetRentalBot.saveWatchlist(S.document);$('save-state').textContent='Saved';renderLcfsOutcomes()}catch(e){$('save-state').textContent=e.message||'Save failed'}}
+function cacheAge(fetchedAtMs){const minutes=Math.max(0,Math.floor((Date.now()-fetchedAtMs)/60000));if(minutes<60)return `${minutes}m`;const hours=Math.floor(minutes/60);if(hours<24)return `${hours}h ${minutes%60}m`;return `${Math.floor(hours/24)}d ${hours%24}h`}function render(){if($('rental-rules-body').contains(document.activeElement)&&document.activeElement?.tagName==='INPUT'){S.renderPending=true;return}S.renderPending=false;const head=$('table-head'),body=$('rental-rules-body');head.replaceChildren();const visible=tableColumnOrder.filter(id=>S.document.visibleColumns.includes(id));for(const id of visible){const base=baseColumns.find(c=>c.id===id),column=S.columns.find(c=>c.id===id),th=el('th',base?.short??compactLabels[id]??column?.label??id);th.title=id==='atlasLocked'?'Bid + rent escrow':base?.full??column?.label??id;head.append(th)}head.append(el('th',''));body.replaceChildren();for(const entry of RulesDisplay.sorted(S.document.entries,S.live)){const tr=el('tr');for(const id of visible)tr.append(baseCell(entry,id)??liveCell(entry,id));const actions=el('td');const review=el('button','Review');review.disabled=!entry.contractAddress;review.onclick=()=>openReview(entry);const remove=el('button','Remove');remove.onclick=async()=>{S.document.entries=S.document.entries.filter(x=>x.id!==entry.id);await save();render()};actions.append(review,remove);tr.append(actions);const res=S.live.get(entry.id),index=visible.indexOf('contractAddress'),statusCell=tr.children[index>=0?index:0]??actions;if(res&&!res.ok)statusCell.append(el('div',res.error,'row-error'));else if(res?.source==='cache')statusCell.append(el('div',`Cached — ${cacheAge(res.fetchedAtMs)} old${res.error?`: ${res.error}`:''}`,'row-error'));body.append(tr)}$('table-footer').colSpan=visible.length+1;summary();applySensitiveVisibility()}
+// Serialize writes to the shared temporary file and snapshot each edit before waiting.
+let watchlistWrite = Promise.resolve();
+function save() {
+  const entries = S.document.entries.filter(entry => entry.contractAddress);
+  const snapshot = structuredClone({ ...S.document, entries });
+  const draft = entries.length !== S.document.entries.length;
+  const state = $('save-state');
+  state.textContent = 'Saving…';
+  const write = watchlistWrite.then(() => window.fleetRentalBot.saveWatchlist(snapshot));
+  watchlistWrite = write.catch(() => {});
+  return write.then(() => {
+    state.textContent = draft ? 'Saved valid rows. Rows without a unique contract are unsaved.' : 'Saved';
+    renderLcfsOutcomes();
+    return true;
+  }, error => {
+    state.textContent = error.message || 'Save failed';
+    return false;
+  });
+}
 function addRow(){S.document.entries.push({id:crypto.randomUUID(),label:'',contractAddress:'',requestedDurationSeconds:2073600,estimatedNetValueAtlas:null,maximumRentalRateAtlasPerDay:0,maximumReservationBidAtlas:0,canSafelyOperate:true,enabled:true,comment:'',lcfs:false});render();const rows=$('rental-rules-body').querySelectorAll('tr');rows[rows.length-1].querySelector('[data-field=contractAddress]').focus()}
 function summary(){}
 function scheduleCountdownRender(){clearTimeout(S.countdownTimer);S.countdownTimer=setTimeout(()=>{render();scheduleCountdownRender()},60000)}

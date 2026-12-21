@@ -468,7 +468,7 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
         if (!await recordLcfsAttempt(key, 'started')) return;
         emitLcfsStatus(entry.id, 'sending', 'Preparing LCFS bid and monitoring live reservation state');
         const [{ loadWatchlist }, { loadBonusSettings, readPendingBonusBid, isPendingBonusBid },
-          { isShortBonusReservation }, { withRpcDeadline, withUrgentRpcPriority }, { createSolanaRpc }] = await Promise.all([
+          { verifyBonusReservation }, { withRpcDeadline, withUrgentRpcPriority }, { createSolanaRpc }] = await Promise.all([
           domainModule('watchlist-store'), domainModule('bonus-store'), domainModule('bonus-bid-evidence'),
           domainModule('rpc-fetch-limiter'), import('@solana/kit'),
         ]);
@@ -497,7 +497,7 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
             ...(bonusRule && {
               bonusMaximumBidAtlas: bonusRule.maximumBidAtlas,
               verifyShortBonusReservation: (raw, mapped) => withRpcDeadline(AbortSignal.timeout(3_000),
-                () => isShortBonusReservation(raw, mapped, latestEntry, latestSettings, directory, historyFile, legacyLcfsPrepareAtMs)),
+                () => verifyBonusReservation(raw, mapped, latestEntry, latestSettings, directory, historyFile, legacyLcfsPrepareAtMs)),
               canReplaceBonusReservation: async () => {
                 const [currentWatchlist, currentRule, currentSettings] = await Promise.all([
                   loadWatchlist(watchlistPath()), bonusRuleFor(), loadRuntimeSettings(),

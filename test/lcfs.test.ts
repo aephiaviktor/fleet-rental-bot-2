@@ -156,7 +156,7 @@ test('LCFS replaces a verified short Bonus reservation once and validates both c
       { ...DEFAULT_SETTINGS, useHeliusSender: true, walletAddress: 'my-wallet', playerProfile: 'our-profile' },
       'stored-secret', undefined, {
         bonusMaximumBidAtlas: 15,
-        verifyShortBonusReservation: async () => true,
+        verifyShortBonusReservation: async () => ({verified:true}),
         simulateBonusReplacement: async () => true,
         loadBalance: async () => 1_000,
         recordPendingFunding: () => {},
@@ -176,6 +176,16 @@ test('LCFS replaces a verified short Bonus reservation once and validates both c
       }, 100_000);
     return { result, sent, prepared };
   }
+  let checks = 0;
+  const rejected = await run({verifyShortBonusReservation: async () => {
+    checks++;
+    return {verified:false, reason:'A newer reservation replaced the recorded Bonus bid'};
+  }});
+  assert.equal(checks,1);
+  assert.deepEqual(rejected.sent,[]);
+  assert.deepEqual(rejected.result,{kind:'blocked',reason:'A newer reservation replaced the recorded Bonus bid'});
+  const offline = await run({verifyShortBonusReservation: async () => { throw new Error('private provider URL'); }});
+  assert.deepEqual(offline.result,{kind:'blocked',reason:'Bonus reservation verification timed out or failed'});
   const success = await run();
   assert.equal(success.result.kind, 'submitted');
   assert.deepEqual(success.prepared, [['rebid', 3 * 86_400]]);
@@ -187,7 +197,7 @@ test('LCFS replaces a verified short Bonus reservation once and validates both c
   assert.deepEqual(warm.sent, ['0.000005']);
   for (const options of [
     { bonusMaximumBidAtlas: 11 },
-    { verifyShortBonusReservation: async () => false },
+
     { canReplaceBonusReservation: async () => false },
     { simulateBonusReplacement: async () => false },
     { loadBalance: async () => 311 },

@@ -16,6 +16,7 @@ import {
   type Instruction,
   type TransactionSigner,
 } from '@solana/kit';
+import type { BonusProof } from './bonus-bid-evidence.js';
 import type { ContractSnapshot } from '@sly-rentals/core';
 import { NEXT_GEN_SRSLY_PROGRAM_ID, type FleetContractSnapshot, type FleetWatchEntry, type WalletOwnership, type WalletPosition } from './model.js';
 import { CLOCK_SYSVAR, createClosingSnapshotReader, deriveWalletPosition, loadRawContractSnapshot, mapContractSnapshot, type ClosingSnapshot } from './protocol-snapshot.js';
@@ -91,7 +92,7 @@ export interface WarmTransactionInput {
 
 export interface LcfsDependencies {
   bonusMaximumBidAtlas?: number;
-  verifyShortBonusReservation?: (raw: ContractSnapshot, mapped: FleetContractSnapshot) => Promise<boolean>;
+  verifyShortBonusReservation?: (raw: ContractSnapshot, mapped: FleetContractSnapshot) => Promise<BonusProof>;
   canReplaceBonusReservation?: () => Promise<boolean>;
   hasPendingBonusBid?: () => Promise<boolean>;
   simulateBonusReplacement?: (wireTransaction: string) => Promise<boolean>;
@@ -364,18 +365,28 @@ export async function executeLcfsAttempt(
   };
   const chainNow = () => now() + clockOffsetMs;
   const bonusMaximum = dependencies.bonusMaximumBidAtlas;
-  const bonusProofs = new Map<string, Promise<boolean>>();
+  const bonusProofs = new Map<string, Promise<BonusProof>>();
+  let replacementReason: string | undefined;
   let replacementSubmitted = false;
   const planReservation = async (raw: ContractSnapshot, mapped: FleetContractSnapshot, position: WalletPosition, atMs: number) => {
     const identity = mapped.reservationIdentity;
+    replacementReason = undefined;
     if (!replacementSubmitted && position.status === 'defending' && identity && bonusMaximum != null
       && dependencies.verifyShortBonusReservation) {
       let verified = bonusProofs.get(identity);
       if (!verified) {
-        verified = dependencies.verifyShortBonusReservation(raw, mapped).catch(() => false);
+        verified = dependencies.verifyShortBonusReservation(raw, mapped).catch((): BonusProof => ({
+          verified: false, reason: 'Bonus reservation verification timed out or failed',
+        }));
         bonusProofs.set(identity, verified);
       }
-      if (await verified) return planLcfsReservation(entry, mapped, position, atMs, { identity, maximumBidAtlas: bonusMaximum });
+      const proof = await verified;
+      if (proof.verified) {
+        const plan = planLcfsReservation(entry, mapped, position, atMs, { identity, maximumBidAtlas: bonusMaximum });
+        if (plan.kind === 'ready' && plan.watchOnly) replacementReason = 'Bonus replacement exceeds the applicable bid cap';
+        return plan;
+      }
+      replacementReason = proof.reason;
     }
     return planLcfsReservation(entry, mapped, position, atMs);
   };
@@ -556,7 +567,7 @@ export async function executeLcfsAttempt(
     const lateReplacement = await replaceHeldBonus(fresh);
     if (lateReplacement) return lateReplacement;
     const closingBids = await preparePair(fresh, referenceBidAtlas);
-    if (!closingBids.length) return { kind: 'blocked', reason: 'No eligible closing bid fits Max Bid and the reservation terms' };
+    if (!closingBids.length) return { kind: 'blocked', reason: replacementReason ?? 'No eligible closing bid fits Max Bid and the reservation terms' };
 
     return withFundingLock(settings.walletAddress, async () => {
       if (await dependencies.hasPendingBonusBid?.()) return { kind: 'blocked', reason: 'Bonus Strategy bid confirmation pending' };
@@ -805,7 +816,7 @@ export async function executeLcfsAttempt(
   }
 
   const firstSignature = primarySignature ?? submissions[0]?.signature;
-  if (!firstSignature) return { kind: 'blocked', reason: 'No LCFS transaction was submitted before the rental ended' };
+  if (!firstSignature) return { kind: 'blocked', reason: replacementReason ?? 'No LCFS transaction was submitted before the rental ended' };
   return { kind: 'submitted', signature: firstSignature, attemptKey: lcfsAttemptKey(entry.id, rentalEndsAtMs) };
 }
 function decodeBase58(value: string): Uint8Array {

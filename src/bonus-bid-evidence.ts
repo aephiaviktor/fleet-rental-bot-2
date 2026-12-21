@@ -8,18 +8,26 @@ import type { AppSettings } from './settings-store.js';
 
 const { parseAnchorEvents } = createRequire(import.meta.url)('@sly-rentals/core/audit') as typeof import('@sly-rentals/core/audit');
 
+export type BonusProof = { verified: true } | { verified: false; reason: string };
+const reject = (reason: string): BonusProof => ({ verified: false, reason });
+const historyOptions = { commitment: 'confirmed', limit: 1_000 } as const;
+
 /** Match the live queue to a finalized, locally recorded Bonus Strategy bid. */
-export async function isShortBonusReservation(
+export async function verifyBonusReservation(
   raw: ContractSnapshot, snapshot: Pick<FleetContractSnapshot, 'reservationBidAtlas' | 'minimumDurationSeconds'>,
   entry: Pick<FleetWatchEntry, 'lcfs' | 'contractAddress' | 'requestedDurationSeconds'>,
   settings: Pick<AppSettings, 'walletAddress' | 'playerProfile' | 'rpcUrl'>,
   dataDirectory: string, historyFile: string, legacyLcfsPrepareAtMs: number,
-): Promise<boolean> {
+): Promise<BonusProof> {
   const queued = raw.queuedRental;
   if (!queued || !entry.lcfs || queued.data.borrower !== settings.walletAddress
-    || queued.data.borrowerProfile !== settings.playerProfile || snapshot.reservationBidAtlas == null) return false;
+    || queued.data.borrowerProfile !== settings.playerProfile || snapshot.reservationBidAtlas == null) {
+    return reject('Holding reservation does not match the Bonus wallet and profile');
+  }
   const duration = Number(queued.data.endTime - queued.data.startTime);
-  if (!Number.isSafeInteger(duration) || duration <= 0 || duration >= entry.requestedDurationSeconds) return false;
+  if (!Number.isSafeInteger(duration) || duration <= 0 || duration >= entry.requestedDurationSeconds) {
+    return reject('Holding reservation does not need a duration increase');
+  }
 
   const { walletAddress, playerProfile, rpcUrl } = settings;
   const pending = await readPendingBonusBid(dataDirectory, walletAddress, entry.contractAddress);
@@ -31,20 +39,54 @@ export async function isShortBonusReservation(
   const candidates = new Set(intents.filter(intent => intent.source === 'bonus' || (!intent.source && legacyBonus))
     .map(intent => intent.signature));
   if (pending && !intents.some(intent => intent.signature === pending.signature && intent.source === 'lcfs')) candidates.add(pending.signature);
-  if (!candidates.size) return false;
+  if (!candidates.size) return reject('No matching local Bonus Strategy bid record');
   const rpc = createSolanaRpc(rpcUrl);
-  // The queue address is reused across rental cycles. An older Bonus receipt
-  // with the same amounts is insufficient if a newer bid replaced it.
-  const recent = await rpc.getSignaturesForAddress(queued.address, { commitment: 'confirmed', limit: 8 }).send();
-  for (const { signature: sig, err } of recent) {
-    if (err !== null) continue;
-    const tx = await rpc.getTransaction(sig, { commitment: 'finalized', encoding: 'json', maxSupportedTransactionVersion: 0 }).send();
-    if (tx?.meta?.err !== null || !tx.meta.logMessages || tx.meta.logMessages.includes('Log truncated')) return false;
-    const event = parseAnchorEvents(tx.meta.logMessages, NEXT_GEN_SRSLY_PROGRAM_ID, tx.slot, sig).reverse().find(event =>
-      event.type === 'ReservationPlaced' && event.contract === entry.contractAddress && event.rentalState === queued.address);
-    if (event?.type !== 'ReservationPlaced') continue;
-    return candidates.has(sig) && event.borrower === walletAddress && event.bidAtlas === queued.data.bidAtlas
-      && event.bidPoints === queued.data.bidPoints && event.escrow === queued.data.escrow;
+  const recent = await rpc.getSignaturesForAddress(queued.address, historyOptions).send();
+  const index = recent.findIndex(item => item.err === null && candidates.has(item.signature));
+  if (index < 0) return reject('Recorded Bonus bid not found in the reservation history');
+  const receipt = recent[index];
+  const newer = recent.slice(0, index).filter(item => item.err === null);
+
+  // The queue is reused. Every later placement by this borrower must also touch
+  // its SRSLY borrower state. Daily payments normally touch only the queue.
+  // Require coverage back to the receipt before excluding unrelated signatures.
+  // During a renewal the active borrower's state can also appear in every
+  // settlement. The borrower wallet itself is required on every ReserveRental.
+  const borrowerIndex = raw.activeRental?.data.borrower === walletAddress
+    ? queued.data.borrower : queued.data.borrowerState;
+  const [tx, borrowerHistory] = await Promise.all([
+    rpc.getTransaction(receipt.signature, { commitment: 'finalized', encoding: 'json', maxSupportedTransactionVersion: 0 }).send(),
+    newer.length ? rpc.getSignaturesForAddress(borrowerIndex, {
+      ...historyOptions, minContextSlot: newer[0].slot,
+    }).send() : null,
+  ]);
+  if (tx?.meta?.err !== null || !tx.meta.logMessages || tx.meta.logMessages.includes('Log truncated')) {
+    return reject('Finalized Bonus bid receipt unavailable or incomplete');
   }
-  return false;
+  const event = parseAnchorEvents(tx.meta.logMessages, NEXT_GEN_SRSLY_PROGRAM_ID, tx.slot, receipt.signature)
+    .reverse().find(e => e.type === 'ReservationPlaced' && e.contract === entry.contractAddress && e.rentalState === queued.address);
+  if (event?.type !== 'ReservationPlaced' || event.borrower !== walletAddress || event.bidAtlas !== queued.data.bidAtlas
+    || event.bidPoints !== queued.data.bidPoints || event.escrow !== queued.data.escrow) {
+    return reject('Recorded Bonus bid differs from the current reservation');
+  }
+  if (borrowerHistory) {
+    const shared = new Set(borrowerHistory.filter(item => item.err === null).map(item => item.signature));
+    if (!shared.has(receipt.signature)) return reject('Borrower history does not cover the recorded Bonus bid');
+    for (const item of newer) {
+      if (!shared.has(item.signature)) continue;
+      const change = await rpc.getTransaction(item.signature, { commitment: 'confirmed', encoding: 'json', maxSupportedTransactionVersion: 0 }).send();
+      if (change?.meta?.err !== null || !change.meta.logMessages || change.meta.logMessages.includes('Log truncated')) {
+        return reject('Cannot verify a newer reservation transaction');
+      }
+      const events = parseAnchorEvents(change.meta.logMessages, NEXT_GEN_SRSLY_PROGRAM_ID, change.slot, item.signature);
+      if (events.some(e => e.type === 'ReservationPlaced' && e.contract === entry.contractAddress && e.rentalState === queued.address)) {
+        return reject('A newer reservation replaced the recorded Bonus bid');
+      }
+      // Only a positively identified settlement can be ignored on both accounts.
+      if (!events.some(e => e.type === 'RentalSettled' && e.contract === entry.contractAddress)) {
+        return reject('Unrecognized activity after the recorded Bonus bid');
+      }
+    }
+  }
+  return { verified: true };
 }

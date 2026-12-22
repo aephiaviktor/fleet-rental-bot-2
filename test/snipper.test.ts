@@ -25,6 +25,21 @@ const valuation = {on:true, days:12, minimum:1000, ships:[
   {name:'Armstrong IMP',maxRate:3000}, {name:'Armstrong IMP Tap',maxRate:350}, {name:'Armstrong IMP Tip',maxRate:100},
 ]};
 
+test('No other ship restricts only its valuation and survives JSON transfer', () => {
+  const strict = {...valuation,noOtherShips:true};
+  const config = validateStrategy({...defaults,valuations:[strict]});
+  const mixed = {...fleet,ships:new Map([['Armstrong IMP',2],['Opal Jet',1]])};
+  assert.equal(firstMatch(config,listing,fleet)?.days,12);
+  assert.equal(firstMatch(config,listing,{...fleet,ships:new Map([['Armstrong IMP',1],['Armstrong IMP Tap',2]])})?.days,12);
+  assert.equal(firstMatch(config,listing,mixed),undefined);
+  assert.equal(firstMatch(config,listing,{...fleet,ships:undefined}),undefined);
+  assert.equal(firstMatch({...config,valuations:[strict,{...valuation,days:2}]},listing,mixed)?.days,2);
+  const json = exportSniperRules(config);
+  assert.equal(JSON.parse(json).version,2);
+  assert.deepEqual(importSniperRules(json).valuations,[{...strict,on:false}]);
+  assert.throws(()=>importSniperRules(json.replace('"noOtherShips": true','"noOtherShips": "false"')),/Invalid No other ship/);
+});
+
 test('Valuation sums mixed fleets, checks the floor separately and accepts exact boundaries', () => {
   const config = validateStrategy({...defaults,valuations:[valuation]});
   const match = (taps:number,tips:number,rate:number) => firstMatch(config,{...listing,rate},
@@ -384,6 +399,9 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   await $('sniper-import').onclick!();
   assert.equal(data.config.valuations.length,2);
   assert.match($('snipper-result').textContent,/Invalid JSON/);
+  file=exportSniperRules({valuations:[{...valuation,noOtherShips:true}],rules:[]});
+  await $('sniper-import').onclick!();
+  assert.equal(data.config.valuations[2].noOtherShips,true);
   data.config.rules.length=data.config.valuations.length=0;
   await runInNewContext('editSnipper(false)',context);
   $('snipper-add').onclick!();
@@ -436,6 +454,18 @@ test('Renderer hides the strategy by default and creates ordered ship conditions
   assert.equal($('snipper-save').textContent,'Check rules');
   assert.equal(columns()[0].children[1].disabled,true);
   assert.ok(!options(columns()[5].children[1]).includes('Opal Jet'));
+  const extra = columns()[5].children[1];
+  assert.equal((extra.children[0] as unknown as {text:string}).text,'No other ship');
+  extra.value=extra.children[0].value;
+  extra.onchange!();
+  const rule = data.config.valuations[0];
+  assert.equal(rule.noOtherShips,true);
+  assert.equal(rule.ships.length,1);
+  assert.equal(rule.ships[0].maxRate,200);
+  assert.equal(columns()[2].children[1].children[0].value,'');
+  assert.equal(columns().at(-3)!.textContent,'No other ship ×');
+  columns().at(-3)!.onclick!();
+  assert.equal(rule.noOtherShips,undefined);
   assert.equal(columns().at(-1)!.children[0].textContent,'Min fleet value/d');
 });
 
@@ -524,7 +554,7 @@ test('Sniper JSON copies only ordered rules and never imports activation or prof
 test('Sniper JSON rejects malformed, incomplete or incompatible files before merging',()=>{
   const file=JSON.parse(exportSniperRules({valuations:[valuation],rules:[imp]}));
   assert.throws(()=>importSniperRules(' '.repeat(1048577)),/limit/);
-  assert.throws(()=>importSniperRules(JSON.stringify({...file,version:2})),/Unsupported/);
+  assert.throws(()=>importSniperRules(JSON.stringify({...file,version:3})),/Unsupported/);
   assert.throws(()=>importSniperRules(JSON.stringify({...file,rules:[{...imp,conditions:[]}]})),/condition/);
   file.valuations[0].ships[0].name='Unknown';
   assert.throws(()=>importSniperRules(JSON.stringify(file)),/Choose a ship/);

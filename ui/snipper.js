@@ -71,9 +71,12 @@ function snipperField(type, value, label, update) {
   return control;
 }
 
-function shipSelect(value, excluded, update) {
+const noOtherShipOption = '__no_other_ship__';
+
+function shipSelect(value, excluded, update, offerNoOtherShip = false) {
   const select = el('select');
   select.setAttribute('aria-label', 'Ship');
+  if (offerNoOtherShip) select.add(new Option('No other ship', noOtherShipOption));
   select.add(new Option('Select ship', ''));
   let group;
   for (const ship of snipperData.ships) {
@@ -133,10 +136,17 @@ function valuationFields(root,valuation) {
   entries.forEach((item,index) => {
     const otherShips = new Set(entries.filter(other => other !== item).map(other => other.name));
     column('Ship',shipSelect(item.name,otherShips,name => {
-      item.name = name;
+      if (name === noOtherShipOption) {
+        snipperChanged(valuation);
+        valuation.noOtherShips = true;
+        // Keep configured ships and prices when selecting the rule-wide option.
+        if (!item.name && entries.length > 1) entries.splice(index,1);
+      } else {
+        item.name = name;
+      }
       renderValuation();
       renderSnipperRules();
-    }));
+    }, !valuation.noOtherShips));
     column('Max rent/d',snipperField('number',item.maxRate,'Max rent/d per ship',v => { item.maxRate=v; }));
     root.append(snipperButton('×','Remove ' + (item.name || 'ship'),() => {
       snipperChanged(valuation);
@@ -146,6 +156,14 @@ function valuationFields(root,valuation) {
       renderSnipperRules();
     }));
   });
+  if (valuation.noOtherShips) {
+    root.append(snipperButton('No other ship ×','Remove No other ship restriction',() => {
+      snipperChanged(valuation);
+      delete valuation.noOtherShips;
+      renderValuation();
+      renderSnipperRules();
+    }));
+  }
   const add = snipperButton('+ Add Ship','Add ship valuation',() => {
     snipperChanged(valuation);
     entries.push({name:'', maxRate:null});
@@ -332,7 +350,7 @@ async function transferSniperRules(importing) {
         added++;
       }
     };
-    append(valuations, rows.valuations, r => JSON.stringify([r.days,r.minimum,r.ships.map(s=>[s.name,s.maxRate])]));
+    append(valuations, rows.valuations, r => JSON.stringify([r.days,r.minimum,!!r.noOtherShips,r.ships.map(s=>[s.name,s.maxRate])]));
     append(rules, rows.rules, r => JSON.stringify([r.days,r.maxRate,r.conditions.map(c=>[c.key,c.value])]));
     const skipped = rows.valuations.length + rows.rules.length - added;
     result.className = '';

@@ -17,6 +17,7 @@ export type Condition = { key: Key; value: string | number };
 export type Rule = { on: boolean; days: number; maxRate: number; conditions: Condition[] };
 export type Valuation = {
   on: boolean; days: number; minimum: number | null;
+  noOtherShips?: boolean;
   ships: { name: string; maxRate: number }[];
 };
 export type Strategy = { valuations: Valuation[]; maxCost: number; maxRentals: number; crew: boolean; sender: boolean; rules: Rule[] };
@@ -46,6 +47,8 @@ function atlas(value: number) {
 
 function validateValuation(input: Valuation): Valuation {
   if (!input || typeof input.on !== 'boolean' || !Array.isArray(input.ships)) throw new Error('Invalid fleet valuation');
+  if (input.noOtherShips !== undefined && typeof input.noOtherShips !== 'boolean')
+    throw new Error('Invalid No other ship setting');
   if (input.on && !input.ships.length) throw new Error('Add at least one ship to Fleet Valuation');
   if (input.on && !(Number(input.minimum) > 0)) throw new Error('Enter Min fleet value/d');
   const seen = new Set<string>();
@@ -56,6 +59,7 @@ function validateValuation(input: Valuation): Valuation {
     return { name, maxRate: atlas(maxRate) };
   });
   return { on: input.on, days: number(input.days,1,true), ships: entries,
+    ...(input.noOtherShips ? { noOtherShips:true } : {}),
     minimum: input.minimum === null ? null : atlas(input.minimum) };
 }
 
@@ -134,6 +138,9 @@ export function firstMatch(config: Strategy, listing: Listing, fleet: Metrics) {
   if (fleet.ships && (!config.crew || fleet.crew)) {
     for (const valuation of config.valuations) {
       if (!canValue(valuation, listing, config.maxCost)) continue;
+      // decodeRoster verifies the full count and drops zero-quantity entries.
+      if (valuation.noOtherShips && [...fleet.ships.keys()].some(name =>
+        !valuation.ships.some(ship => ship.name === name))) continue;
       const value = fleetValue(valuation, fleet);
       if (value >= units(valuation.minimum!) && value >= units(listing.rate)) return valuation;
     }

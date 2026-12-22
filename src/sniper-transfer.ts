@@ -23,7 +23,10 @@ function portable(rows: Rows) {
 }
 
 export function exportSniperRules(rows: Rows) {
-  const json = JSON.stringify({format, version:1, ...portable(rows)}, null, 2) + '\n';
+  const validated = portable(rows);
+  // Older clients would silently discard the restriction on import.
+  const version = validated.valuations.some(v => v.noOtherShips) ? 2 : 1;
+  const json = JSON.stringify({format, version, ...validated}, null, 2) + '\n';
   if (Buffer.byteLength(json) > maxRuleBytes) throw new Error('Rules exceed the 1 MB file limit.');
   return json;
 }
@@ -33,6 +36,6 @@ export function importSniperRules(json: string) {
   let file;
   try { file = JSON.parse(json.replace(/^\uFEFF/, '')); }
   catch { throw new Error('Invalid JSON. Select an exported Sniper rules file.'); }
-  if (file?.format !== format || file.version !== 1) throw new Error('Unsupported Sniper rules file or version.');
+  if (file?.format !== format || ![1,2].includes(file.version)) throw new Error('Unsupported Sniper rules file or version.');
   return portable(file);
 }

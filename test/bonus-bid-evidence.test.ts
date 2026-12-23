@@ -44,6 +44,8 @@ test('LCFS proves which bid holds the queue, including Bonus bids saved before s
   const mapped = { reservationBidAtlas: 10, minimumDurationSeconds: 86_400 };
   let signatures = [legacySignature];
   let borrowerIndex = [legacySignature];
+  const pages: (string | undefined)[] = [];
+  let repeatPage = false;
   const reads: string[] = [];
   let unavailable = '';
   globalThis.fetch = async (_url, init) => {
@@ -51,8 +53,11 @@ test('LCFS proves which bid holds the queue, including Bonus bids saved before s
     if (method === 'getSignaturesForAddress') {
       assert.ok([rentalState,borrower].includes(params[0]));
       const list = params[0] === rentalState ? signatures : borrowerIndex;
-      return Response.json({jsonrpc:'2.0', id, result: list.slice(0,params[1].limit)
-        .map((signature,i) => ({signature,err:null,slot:1000-i}))});
+      const { before, limit } = params[1];
+      if (params[0] === borrower) pages.push(before);
+      const start = before && !repeatPage ? list.indexOf(before) + 1 : 0;
+      return Response.json({jsonrpc:'2.0', id, result: list.slice(start,start+limit)
+        .map(signature => ({signature,err:null,slot:signature === legacySignature ? 1000 : 1001}))});
     }
     assert.equal(method, 'getTransaction');
     reads.push(params[0]);
@@ -76,9 +81,27 @@ test('LCFS proves which bid holds the queue, including Bonus bids saved before s
     assert.equal((await verify()).verified,true);
     assert.deepEqual(reads,[legacySignature]);
   }
+  const activity = Array.from({length:2000},(_,i) => '4'.repeat(83) + String(i).padStart(4,'0').replaceAll('0','A'));
+  borrowerIndex = [...activity,legacySignature];
+  pages.length = reads.length = 0;
+  assert.equal((await verify()).verified,true);
+  assert.deepEqual(pages,[undefined,activity[999],activity[1999]]);
+  assert.deepEqual(reads,[legacySignature]);
+  repeatPage = true;
+  pages.length = 0;
+  assert.equal((await verify()).verified,false);
+  assert.equal(pages.length,2);
+  repeatPage = false;
+  borrowerIndex = activity.slice(0,1000);
+  assert.equal((await verify()).verified,false,'missing receipt after a full page');
   borrowerIndex = [];
   assert.deepEqual(await verify(),{verified:false,reason:'Borrower history does not cover the recorded Bonus bid'});
   signatures = [currentSignature,...signatures];
+  for (const offset of [0,1000]) {
+    borrowerIndex = [...activity,legacySignature];
+    borrowerIndex[offset] = currentSignature;
+    assert.deepEqual(await verify(),{verified:false,reason:'A newer reservation replaced the recorded Bonus bid'});
+  }
   borrowerIndex = [currentSignature,legacySignature];
   assert.deepEqual(await verify(),{verified:false,reason:'A newer reservation replaced the recorded Bonus bid'});
   isPayment = true;

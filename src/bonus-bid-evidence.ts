@@ -54,11 +54,10 @@ export async function verifyBonusReservation(
   // settlement. The borrower wallet itself is required on every ReserveRental.
   const borrowerIndex = raw.activeRental?.data.borrower === walletAddress
     ? queued.data.borrower : queued.data.borrowerState;
+  const borrowerOptions = { ...historyOptions, minContextSlot: newer[0]?.slot };
   const [tx, borrowerHistory] = await Promise.all([
     rpc.getTransaction(receipt.signature, { commitment: 'finalized', encoding: 'json', maxSupportedTransactionVersion: 0 }).send(),
-    newer.length ? rpc.getSignaturesForAddress(borrowerIndex, {
-      ...historyOptions, minContextSlot: newer[0].slot,
-    }).send() : null,
+    newer.length ? rpc.getSignaturesForAddress(borrowerIndex, borrowerOptions).send() : null,
   ]);
   if (tx?.meta?.err !== null || !tx.meta.logMessages || tx.meta.logMessages.includes('Log truncated')) {
     return reject('Finalized Bonus bid receipt unavailable or incomplete');
@@ -70,8 +69,27 @@ export async function verifyBonusReservation(
     return reject('Recorded Bonus bid differs from the current reservation');
   }
   if (borrowerHistory) {
-    const shared = new Set(borrowerHistory.filter(item => item.err === null).map(item => item.signature));
-    if (!shared.has(receipt.signature)) return reject('Borrower history does not cover the recorded Bonus bid');
+    // Keep only queue activity, even when the wallet has thousands of unrelated transactions.
+    const relevant = new Set(newer.map(item => item.signature));
+    relevant.add(receipt.signature);
+    const shared = new Set<string>();
+    const cursors = new Set<string>();
+    let page = borrowerHistory;
+    while (true) {
+      for (const item of page) {
+        if (item.err === null && relevant.has(item.signature)) shared.add(item.signature);
+      }
+      if (shared.has(receipt.signature)) break;
+      const last = page.at(-1);
+      // A single slot can span pages. Only stop after passing the receipt slot.
+      if (!last || page.length < historyOptions.limit || last.slot < receipt.slot || cursors.has(last.signature)) {
+        return reject('Borrower history does not cover the recorded Bonus bid');
+      }
+      cursors.add(last.signature);
+      page = await rpc.getSignaturesForAddress(borrowerIndex, {
+        ...borrowerOptions, before: last.signature,
+      }).send();
+    }
     for (const item of newer) {
       if (!shared.has(item.signature)) continue;
       const change = await rpc.getTransaction(item.signature, { commitment: 'confirmed', encoding: 'json', maxSupportedTransactionVersion: 0 }).send();

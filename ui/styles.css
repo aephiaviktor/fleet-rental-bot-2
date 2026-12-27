@@ -41,6 +41,10 @@
   border-radius: 8px;
   background: var(--soft);
 }
+.earnings-summary .claim-card { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 12px; flex-basis: 300px; }
+.claim-card dd:last-child { grid-column: 2; grid-row: 1 / 3; }
+#claim-status:empty { display: none; }
+#claim-status { padding-bottom: 0; }
 .earnings-summary dt, .earnings-note { color: var(--muted); }
 .earnings-summary dd {
   margin: .25rem 0 0;

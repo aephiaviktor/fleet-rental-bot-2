@@ -1163,6 +1163,34 @@ ipcMain.handle('history:load', async (_event, refresh = false) => {
   })), error, configured: Boolean(settings.playerProfile) };
 });
 
+ipcMain.handle('earnings:balance', async event => {
+  requireTrustedUpdaterRenderer(event);
+  await requireAephiaAccess();
+  const { readClaim } = await domainModule('atlas-claim');
+  try { return await readClaim(await loadRuntimeSettings()); }
+  catch { return { message: 'Claimable balance unavailable. Refresh earnings to retry.' }; }
+});
+
+ipcMain.handle('earnings:claim', async event => {
+  requireTrustedUpdaterRenderer(event);
+  const { claimAtlas } = await domainModule('atlas-claim');
+  try {
+    return await claimAtlas(async () => {
+      requireTrustedUpdaterRenderer(event);
+      await requireAephiaAccess();
+      return loadRuntimeSettings();
+    }, async (wallet, units) => {
+      const amount = (Number(units) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 });
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'question', buttons: ['Cancel', 'Claim ATLAS'], defaultId: 0, cancelId: 0, noLink: true,
+        title: 'Claim ATLAS', message: `Claim the full balance of ${amount} ATLAS?`,
+        detail: `Destination bot wallet (${INSTANCE.instance})\n${wallet}\n\nSRSLY transfers all available refunds and bonuses at execution. The borrower account stays open. A SOL network fee applies. No Sender tip.`,
+      });
+      return response === 1;
+    });
+  } catch { return { message: 'Unable to prepare claim. Check your wallet and RPC settings.' }; }
+});
+
 ipcMain.handle('earnings:load', async (_event, refresh = false) => {
   await requireAephiaAccess();
   const settings = await loadRuntimeSettings();

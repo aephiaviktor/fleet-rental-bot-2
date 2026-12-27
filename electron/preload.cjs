@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld('fleetRentalBot', {
   openHistoryTransaction: (signature) => ipcRenderer.invoke('history:open-transaction', signature),
   openHistoryAccount: (address) => ipcRenderer.invoke('history:open-account', address),
   loadRentalHistory: (refresh = false) => ipcRenderer.invoke('history:load', refresh),
+  loadClaimBalance: () => ipcRenderer.invoke('earnings:balance'),
+  claimAtlas: () => ipcRenderer.invoke('earnings:claim'),
   loadAtlasEarnings: (refresh = false) => ipcRenderer.invoke('earnings:load', refresh),
   loadSnipper: () => ipcRenderer.invoke('snipper:load'),
   exportSniperRules: rows => ipcRenderer.invoke('sniper:export', rows),

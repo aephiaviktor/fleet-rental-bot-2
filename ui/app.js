@@ -391,6 +391,7 @@ function renderAtlasEarnings(report) {
 }
 
 async function showAtlasEarnings(refresh = true, showSavedFirst = false) {
+  void updateClaim();
   if (earningsLoading) return;
   earningsLoading = true;
   const profile = S.settings?.playerProfile;
@@ -422,6 +423,45 @@ $('open-history').onclick = () => {
 };
 $('refresh-history').onclick = () => void showRentalHistory('full');
 $('open-reservations').onclick = () => { selectMainPanel('open-reservations'); render(); };
+let claimBusy = false;
+let claimTimer;
+async function updateClaim(submit = false, checks = 6) {
+  if (claimBusy) return;
+  claimBusy = true;
+  clearTimeout(claimTimer);
+  const button = $('claim-atlas');
+  const status = $('claim-status');
+  const amount = $('claim-balance');
+  button.disabled = true;
+  status.textContent = submit ? 'Checking claim…' : 'Checking balance…';
+  amount.textContent = '—';
+  try {
+    const api = window.fleetRentalBot;
+    const action = submit ? await api.claimAtlas() : null;
+    const result = await api.loadClaimBalance();
+    if (result.units != null) {
+      amount.textContent = Number(result.units) < 500000 && result.units !== '0'
+        ? '<0.01 ATLAS' : n(Number(result.units) / 1e8) + ' ATLAS';
+      button.disabled = result.units === '0' || !!result.pending;
+    }
+    const message = result.message || action?.message || '';
+    status.textContent = message;
+    const signature = result.signature || action?.signature;
+    if (signature) {
+      const link = el('button', 'View transaction', 'earnings-transaction');
+      link.type = 'button';
+      link.onclick = () => api.openHistoryTransaction(signature);
+      status.append(' ', link);
+    }
+    if (result.pending && checks > 0) claimTimer = setTimeout(() => {
+      if (!$('earnings-panel').hidden) void updateClaim(false, checks - 1);
+    }, 2500);
+  } catch {
+    status.textContent = 'Claim status unavailable. Refresh earnings to check again.';
+  } finally { claimBusy = false; }
+}
+$('claim-atlas').onclick = () => void updateClaim(true);
+
 $('open-earnings').onclick = () => { selectMainPanel('open-earnings'); void showAtlasEarnings(true, true); };
 $('refresh-earnings').onclick = () => void showAtlasEarnings();
 

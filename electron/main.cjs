@@ -1207,7 +1207,7 @@ ipcMain.handle('earnings:load', async (_event, refresh = false) => {
     if (!earningsRefreshes.has(key)) {
       const task = (async () => {
         const roles = await (await domainModule('player-profile')).resolveHistoryWallets(settings.playerProfile, settings.rpcUrl);
-        recordEarningsWalletScope(file, settings.playerProfile, roles.addresses);
+        recordEarningsWalletScope(file, settings.playerProfile, roles.addresses, roles.main);
         let failed = false;
         const scannedWallets = [...new Set([...roles.addresses, settings.walletAddress].filter(Boolean))];
         try { await refreshStoredRentalHistory(settings, scannedWallets); } catch { failed = true; }

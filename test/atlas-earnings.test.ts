@@ -207,13 +207,36 @@ test('Claim history groups successful SRSLY withdrawals by transaction without c
   const cached = JSON.parse(JSON.stringify(claims,(_,v)=>typeof v==='bigint'?String(v):v));
   const other = event(2,2,'other',{type:'BorrowerClaimed',amount:dust(5),borrower:'unknown'});
   const recent = event(3,3,'next',{type:'BorrowerClaimed',amount:dust(2),borrower:wallet});
-  const report = calculateAtlasEarnings([...cached,...claims,other,recent,{...recent,index:1}],profile,scope,new Map(),account);
+  const report = calculateAtlasEarnings([...cached,...claims,other,recent,{...recent,index:1}],profile,scope,new Map(),account,wallet);
   assert.deepEqual(report.claims,[
-    {signature:recent.signature,at:3*DAY,amount:4},
-    {signature:'withdrawal',at:1234000,amount:221147.80064},
+    {signature:recent.signature,at:3*DAY,amount:4,borrower:wallet,walletLabel:'Main'},
+    {signature:'withdrawal',at:1234000,amount:221147.80064,borrower:account,walletLabel:'Hot'},
   ]);
   assert.equal(report.rows.length,0);
   assert.equal(report.totalBonusAtlas,null);
   assert.equal(report.aprPct,null);
   assert.deepEqual(calculateAtlasEarnings(cached,profile,scope).claims,[]);
+  const mixed = calculateAtlasEarnings([recent, {...recent,index:1,event:{...recent.event,borrower:account}}],
+    profile,scope,new Map(),account,wallet);
+  assert.deepEqual(mixed.claims.map(c => [c.walletLabel,c.amount]), [['Main',2],['Hot',2]]);
+  assert.equal(calculateAtlasEarnings([recent],profile,scope).claims[0].walletLabel,'Unknown');
+});
+
+test('cached claims distinguish profile wallets after refresh and tolerate older address-only caches', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'claim-roles-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'history.db');
+  recordEarningsWalletScope(file, profile, scope, wallet);
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE history_evidence(profile TEXT, payload TEXT)');
+  const claim = event(1,1,'fleet',{ type:'BorrowerClaimed', borrower:wallet, amount:dust(1) });
+  db.prepare('INSERT INTO history_evidence VALUES (?,?)').run(profile, JSON.stringify(claim));
+  db.prepare('UPDATE history_earnings_wallets SET payload=?').run(JSON.stringify(scope));
+  db.close();
+  assert.equal(readAtlasEarnings(file, profile).claims[0].walletLabel, 'Unknown');
+  recordEarningsWalletScope(file, profile, scope, wallet);
+  assert.equal(readAtlasEarnings(file, profile).claims[0].walletLabel, 'Main');
+  assert.equal(readAtlasEarnings(file, profile, undefined, wallet).claims[0].walletLabel, 'Hot');
+  recordEarningsWalletScope(file, profile, scope, scope[1]);
+  assert.equal(readAtlasEarnings(file, profile).claims[0].walletLabel, 'Other');
 });

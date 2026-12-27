@@ -392,6 +392,8 @@ function renderAtlasEarnings(report) {
     : report.error ? 'Claim history refresh incomplete.' : 'No confirmed claims in available history.';
   for (const claim of report.claims) {
     const row = el('tr');
+    const wallet = el('td', claim.walletLabel);
+    wallet.title = claim.borrower;
     const transaction = el('td');
     const link = el('button', 'View on Solscan', 'earnings-transaction');
     link.type = 'button';
@@ -400,7 +402,7 @@ function renderAtlasEarnings(report) {
       .catch(() => { $('claim-history-status').textContent = 'Could not open the transaction.'; });
     transaction.append(link);
     row.append(el('td', RulesDisplay.utc(claim.at).replace(/ UTC$/, '')),
-      el('td', claim.amount < 0.005 ? '<0.01' : n(claim.amount)), transaction);
+      el('td', claim.amount < 0.005 ? '<0.01' : n(claim.amount)), wallet, transaction);
     claims.append(row);
   }
   const counts = `${report.rows.length} outbid · ${report.verifiedCount} verified bonuses · ${report.aprCount} with APR`;

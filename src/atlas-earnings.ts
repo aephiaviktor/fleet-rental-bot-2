@@ -136,7 +136,7 @@ export interface AtlasEarningsRow {
 }
 
 export interface AtlasEarningsReport {
-  claims: { signature: string; at: number; amount: number }[];
+  claims: { signature: string; at: number; amount: number; borrower: string; walletLabel: 'Hot' | 'Main' | 'Other' | 'Unknown' }[];
   rows: AtlasEarningsRow[];
   totalBonusAtlas: number | null;
   aprPct: number | null;
@@ -165,8 +165,8 @@ function annualized(profit: bigint, atlasUnitMs: bigint): number | null {
 
 /** Rebuild each contract's queue from saved confirmed evidence. State addresses can be reused. */
 export function calculateAtlasEarnings(events: HistoryEvidence[], profile: string, wallets: readonly string[],
-  atlasPerSol: ReadonlyMap<number, number> = new Map(), hotWallet = ''): AtlasEarningsReport {
-  const claimed = new Map<string, { at:number; amount:bigint }>();
+  atlasPerSol: ReadonlyMap<number, number> = new Map(), hotWallet = '', mainWallet: string | null = null): AtlasEarningsReport {
+  const claimed = new Map<string, { signature:string; borrower:string; at:number; amount:bigint }>();
   const walletSet = new Set(wallets);
   const rows: AtlasEarningsRow[] = [];
   const pending = new Map<string, HistoryEvidence>();
@@ -182,8 +182,9 @@ export function calculateAtlasEarnings(events: HistoryEvidence[], profile: strin
       const borrower = e.event.borrower;
       const amount = units(e.event.amount);
       if (borrower && (walletSet.has(borrower) || borrower === hotWallet) && amount) {
-        const previous = claimed.get(e.signature);
-        claimed.set(e.signature, { at:e.at, amount:(previous?.amount ?? 0n) + amount });
+        const key = `${e.signature}:${borrower}`;
+        const previous = claimed.get(key);
+        claimed.set(key, { signature:e.signature, borrower, at:e.at, amount:(previous?.amount ?? 0n) + amount });
       }
       continue;
     }
@@ -271,21 +272,22 @@ export function calculateAtlasEarnings(events: HistoryEvidence[], profile: strin
     }
   }
   rows.sort((a, b) => b.outbidAtMs - a.outbidAtMs || a.id.localeCompare(b.id));
-  const claims = [...claimed].map(([signature, claim]) => ({
-    signature, at:claim.at, amount:Number(claim.amount) / ATLAS_SCALE,
+  const claims = [...claimed.values()].map<AtlasEarningsReport['claims'][number]>(claim => ({
+    ...claim, amount:Number(claim.amount) / ATLAS_SCALE,
+    walletLabel: claim.borrower === hotWallet ? 'Hot' : claim.borrower === mainWallet ? 'Main' : mainWallet ? 'Other' : 'Unknown',
   })).sort((a,b) => b.at - a.at || a.signature.localeCompare(b.signature));
   return { rows, claims, totalBonusAtlas: verifiedCount === 0 ? null : Number(total) / ATLAS_SCALE,
     aprPct: annualized(pooledProfit, pooledCapitalTime), aprCount, verifiedCount };
 }
 
-export function recordEarningsWalletScope(file: string, profile: string, wallets: readonly string[]): void {
+export function recordEarningsWalletScope(file: string, profile: string, wallets: readonly string[], main: string | null = null): void {
   if (!profile || !wallets.length) return;
   mkdirSync(dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS history_earnings_wallets(profile TEXT PRIMARY KEY, payload TEXT NOT NULL)');
     db.prepare('INSERT INTO history_earnings_wallets VALUES (?,?) ON CONFLICT(profile) DO UPDATE SET payload=excluded.payload')
-      .run(profile, JSON.stringify(wallets));
+      .run(profile, JSON.stringify({ addresses: wallets, main }));
   } finally { db.close(); }
 }
 
@@ -297,9 +299,11 @@ export function readAtlasEarnings(file: string, profile: string, wallets?: reado
     const events = table ? db.prepare('SELECT payload FROM history_evidence WHERE profile=?').all(profile)
       .map(row => JSON.parse(String(row.payload)) as HistoryEvidence) : [];
     const scopeTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='history_earnings_wallets'").get();
-    const scope = scopeTable && wallets === undefined
-      ? JSON.parse(String(db.prepare('SELECT payload FROM history_earnings_wallets WHERE profile=?').get(profile)?.payload || '[]')) as string[]
+    const cached = scopeTable && wallets === undefined
+      ? JSON.parse(String(db.prepare('SELECT payload FROM history_earnings_wallets WHERE profile=?').get(profile)?.payload || '[]')) as string[] | { addresses: string[]; main: string | null }
       : [];
-    return calculateAtlasEarnings(events, profile, wallets ?? scope, readEarningsRates(db), hotWallet);
+    // Earlier versions stored only the profile addresses, without verified roles.
+    const scope = Array.isArray(cached) ? { addresses: cached, main: null } : cached;
+    return calculateAtlasEarnings(events, profile, wallets ?? scope.addresses, readEarningsRates(db), hotWallet, scope.main);
   } finally { db.close(); }
 }

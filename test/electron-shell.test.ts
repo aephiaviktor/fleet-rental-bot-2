@@ -330,6 +330,7 @@ test('ATLAS Earned places both bids between locked ATLAS and bonus and displays 
     ['Fleet', 'Outbid at (UTC)', 'Time held', 'ATLAS locked', 'My bid', 'Challenger bid', 'Bonus earned', 'SOL fees (ATLAS)', 'Net profit (ATLAS)', 'APR']);
 
   class Element {
+    title = '';
     children: Element[] = [];
     constructor(public textContent = '') {}
     append(...children: Element[]) { this.children.push(...children); }
@@ -343,7 +344,7 @@ test('ATLAS Earned places both bids between locked ATLAS and bonus and displays 
     $: (id: string) => elements.get(id), el: (_tag: string, value: string) => new Element(value),
     RulesDisplay: { utc: () => '2026-10-29 17:04:31 UTC' }, heldTime: () => '2d',
   });
-  render({ configured: true, claims:[{at:1234,amount:221147.80064,signature:'claim-signature'}], totalBonusAtlas: 218.9781, aprPct: 42.1234, verifiedCount: 1, aprCount: 1, rows: [{
+  render({ configured: true, claims:[{at:1234,amount:221147.80064,signature:'claim-signature',walletLabel:'Hot',borrower:'hot-address'}], totalBonusAtlas: 218.9781, aprPct: 42.1234, verifiedCount: 1, aprCount: 1, rows: [{
     fleetName: 'TPT-M', atlasLocked: 49945.1234, myBid: { amount: 12.3456, currency: 'Points' },
     challengerBid: { amount: 2404.129, currency: 'ATLAS' }, bonusAtlas: 218.9781, aprPct: 42.1234,
     bidCostSol: 0.0002053, solFeesAtlas: 161.3544, netProfitAtlas: 57.6237,
@@ -353,7 +354,9 @@ test('ATLAS Earned places both bids between locked ATLAS and bonus and displays 
   const cells = elements.get('claim-history-body')!.children[0].children;
   assert.equal(cells[0].textContent,'2026-10-29 17:04:31');
   assert.equal(cells[1].textContent,formatted(221147.80064));
-  assert.equal(cells[2].children[0].textContent,'View on Solscan');
+  assert.equal(cells[2].textContent,'Hot');
+  assert.equal(cells[2].title,'hot-address');
+  assert.equal(cells[3].children[0].textContent,'View on Solscan');
   assert.equal(elements.get('earnings-total')!.textContent, `${formatted(218.9781)} ATLAS`);
   assert.equal(elements.get('earnings-apr')!.textContent, `${formatted(42.1234)}%`);
   assert.deepEqual(elements.get('earnings-body')!.children[0].children.slice(3).map(cell => cell.textContent), [

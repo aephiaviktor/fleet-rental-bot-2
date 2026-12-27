@@ -384,14 +384,34 @@ function renderAtlasEarnings(report) {
     tr.append(fleet, outbid, held, locked, myBid, challengerBid, bonus, fees, net, apr);
     body.append(tr);
   }
+  const claims = $('claim-history-body');
+  claims.replaceChildren();
+  $('claim-history-table').hidden = !report.claims.length;
+  $('claim-history-status').textContent = report.claims.length
+    ? 'Confirmed withdrawals for this profile include refunds and bonuses.'
+    : report.error ? 'Claim history refresh incomplete.' : 'No confirmed claims in available history.';
+  for (const claim of report.claims) {
+    const row = el('tr');
+    const transaction = el('td');
+    const link = el('button', 'View on Solscan', 'earnings-transaction');
+    link.type = 'button';
+    link.title = claim.signature;
+    link.onclick = () => window.fleetRentalBot.openHistoryTransaction(claim.signature)
+      .catch(() => { $('claim-history-status').textContent = 'Could not open the transaction.'; });
+    transaction.append(link);
+    row.append(el('td', RulesDisplay.utc(claim.at).replace(/ UTC$/, '')),
+      el('td', claim.amount < 0.005 ? '<0.01' : n(claim.amount)), transaction);
+    claims.append(row);
+  }
   const counts = `${report.rows.length} outbid · ${report.verifiedCount} verified bonuses · ${report.aprCount} with APR`;
   $('earnings-status').textContent = !report.configured ? 'Configure a Player Profile in Settings.'
     : report.error ? `Refresh incomplete. Showing saved evidence. ${counts}.`
     : report.rows.length ? counts : 'No confirmed outbid reservations found in available history.';
 }
 
-async function showAtlasEarnings(refresh = true, showSavedFirst = false) {
-  void updateClaim();
+let claimsNeedRefresh = false;
+async function showAtlasEarnings(refresh = true, showSavedFirst = false, checkBalance = true) {
+  if (checkBalance) void updateClaim();
   if (earningsLoading) return;
   earningsLoading = true;
   const profile = S.settings?.playerProfile;
@@ -409,10 +429,15 @@ async function showAtlasEarnings(refresh = true, showSavedFirst = false) {
     }
   } catch (error) {
     $('earnings-status').textContent = 'Earnings are unavailable.';
+    $('claim-history-status').textContent = 'Could not refresh claim history.';
   } finally {
     earningsLoading = false;
     $('refresh-earnings').disabled = false;
     if (S.settings?.playerProfile !== profile && !$('earnings-panel').hidden) void showAtlasEarnings(true, true);
+    else if (claimsNeedRefresh) {
+      claimsNeedRefresh = false;
+      void showAtlasEarnings(true, false, false);
+    }
   }
 }
 
@@ -452,6 +477,10 @@ async function updateClaim(submit = false, checks = 6) {
       link.type = 'button';
       link.onclick = () => api.openHistoryTransaction(signature);
       status.append(' ', link);
+    }
+    if (result.confirmed || action?.confirmed) {
+      if (earningsLoading) claimsNeedRefresh = true;
+      else void showAtlasEarnings(true, false, false);
     }
     if (result.pending && checks > 0) claimTimer = setTimeout(() => {
       if (!$('earnings-panel').hidden) void updateClaim(false, checks - 1);
@@ -496,7 +525,7 @@ function compareBonusValues(a, b, direction) {
   return direction === 'descending' ? -order : order;
 }
 
-function activeBonusListings(market, configuration, report) {
+function activeBonusListings(market, configuration, report, includeHidden = false) {
   const armed = new Set(configuration.rules.filter(rule => rule.fcfs).map(rule => rule.contractAddress));
   const now = Date.now();
   const listings = new Map((market?.rows ?? []).map(row => [row.contractAddress, row]));
@@ -519,7 +548,7 @@ function activeBonusListings(market, configuration, report) {
       ends: listing.endsAtMs,
     };
   }).filter(({ listing, rate, ends }) => ends > now
-    && (rate >= configuration.minimumRateAtlasPerDay || armed.has(listing.contractAddress)));
+    && (includeHidden || rate >= configuration.minimumRateAtlasPerDay || armed.has(listing.contractAddress)));
 }
 
 function renderBonusStrategy(force = false) {
@@ -572,12 +601,17 @@ function renderBonusStrategy(force = false) {
       ? null : outcome.detail;
     const saved = scan.demand.get(contractAddress);
     const proof = saved?.revision === listing.demand?.revision ? saved?.diagnostic : null;
+    const periods = proof?.outbids ?? [];
+    const count = periods.reduce((sum, period) => sum + period.count, 0);
     const pending = !proof && demandRun?.pending.has(contractAddress);
     return {
       contractAddress, rule, position, outcome, fcfsDetail, nextCheckAtMs: paused ? null : check?.nextCheckAtMs,
       name: snapshot?.fleetName || listing?.fleetName || entry?.label || contractAddress,
       rate, ends, duration, openingBid: rate, nextBid, requiredAtlas: quote?.requiredAtlas ?? estimate,
       maximumBidAtlas: rule.maximumBidAtlas, fcfsEnabled: rule.fcfs && !legacyOrphan, detail: paused ?? positionLabel, pending, proof,
+      avgOutbid: count ? periods.reduce((sum, period) => sum + period.total, 0) / count : null,
+      maxOutbid: count ? Math.max(...periods.map(period => period.maximum)) : null,
+      sample: periods.length ? `${count} ATLAS outbid${count === 1 ? '' : 's'} · Outbids in ${periods.filter(p => p.count).length} of ${periods.length} completed periods.${proof.historyPartial ? ' Older history incomplete.' : ''}` : '',
       wallets: proof?.status === 'verified' ? proof.wallets : null,
     };
   });
@@ -595,7 +629,7 @@ function renderBonusStrategy(force = false) {
     || compareBonusValues(a.rate, b.rate, 'descending')
     || a.name.localeCompare(b.name));
   for (const { contractAddress, rule, position, outcome, fcfsDetail, nextCheckAtMs, name, rate, duration, ends,
-    openingBid, nextBid, requiredAtlas, maximumBidAtlas, fcfsEnabled, detail, pending, proof } of rows) {
+    openingBid, nextBid, requiredAtlas, maximumBidAtlas, fcfsEnabled, detail, pending, proof, avgOutbid, maxOutbid, sample } of rows) {
     const tr = el('tr');
     const fleet = el('td', name);
     fleet.title = contractAddress;
@@ -640,8 +674,13 @@ function renderBonusStrategy(force = false) {
       diagnostic.onclick = () => showBonusDemand(name, proof);
       demandCell.append(diagnostic);
     }
+    const outbidCell = value => {
+      const cell = el('td', (value == null ? '—' : n(value)) + (proof?.historyPartial ? '*' : ''));
+      cell.title = sample || (pending ? 'Loading history…' : proof?.detail || 'No comparable outbids.');
+      return cell;
+    };
     tr.append(fleet, el('td', n(rate)), el('td', n(duration == null ? null : duration / 86400, 4)), opening,
-      el('td', n(nextBid)), required, ending, capCell, fcfsCell, status, demandCell);
+      el('td', n(nextBid)), required, ending, capCell, fcfsCell, status, demandCell, outbidCell(avgOutbid), outbidCell(maxOutbid));
     body.append(tr);
   }
   if (!scanning && !rows.length && !note.textContent && market?.fetchedAtMs) {
@@ -656,7 +695,7 @@ bonusHead.onclick = event => {
   const column = button.dataset.bonusSort;
   const direction = column === bonusSort.column
     ? (bonusSort.direction === 'ascending' ? 'descending' : 'ascending')
-    : column === 'wallets' ? 'descending' : 'ascending';
+    : ['wallets', 'avgOutbid', 'maxOutbid'].includes(column) ? 'descending' : 'ascending';
   bonusSort = { column, direction };
   bonusHead.querySelector('[aria-sort]')?.removeAttribute('aria-sort');
   button.parentElement.setAttribute('aria-sort', direction);
@@ -687,7 +726,7 @@ async function scanBonusMarket(refresh = false) {
     const demand = new Map(previous?.demand);
     if (!report.error && report.fetchedAtMs !== previous?.report.fetchedAtMs) {
       for (const [contract, proof] of demand) {
-        if (!['verified', 'no-completed-period'].includes(proof.diagnostic.status)) demand.delete(contract);
+        if (proof.diagnostic.historyPartial || !['verified', 'no-completed-period'].includes(proof.diagnostic.status)) demand.delete(contract);
       }
     }
     for (const [contract, proof] of Object.entries(report.proofs ?? {})) demand.set(contract, proof);
@@ -777,8 +816,8 @@ async function checkBonusDemand() {
     bonusDemandRequest.recheck = true;
     return;
   }
-  const active = () => activeBonusListings(bonusMarket.report, bonusStrategy.configuration,
-    latestBonusStatus?.profile === profile ? latestBonusStatus : null);
+  const active = (includeHidden = false) => activeBonusListings(bonusMarket.report, bonusStrategy.configuration,
+    latestBonusStatus?.profile === profile ? latestBonusStatus : null, includeHidden);
   const revisions = new Map(active().filter(({ listing }) => listing.demand
     && scan.demand.get(listing.contractAddress)?.revision !== listing.demand.revision)
     .map(({ listing }) => [listing.contractAddress, listing.demand.revision]));
@@ -794,10 +833,19 @@ async function checkBonusDemand() {
   try {
     const batchSize = Math.max(1, Math.min(4, Math.floor(S.settings?.rpcRequestsPerSecond ?? 4)));
     for (let i = 0; i < ids.length && current() && !$('bonus-panel').hidden; i += batchSize) {
-      const batch = ids.slice(i, i + batchSize);
+      // A threshold edit can hide fleets while the previous batch is in flight.
+      const visible = new Map(active().map(({ listing }) => [listing.contractAddress, listing.demand?.revision]));
+      const batch = ids.slice(i, i + batchSize).filter(contract => {
+        const revision = revisions.get(contract);
+        if (visible.get(contract) === revision && bonusMarket.demand.get(contract)?.revision !== revision) return true;
+        pending.delete(contract);
+        request.total--;
+        return false;
+      });
+      if (!batch.length) continue;
       const proofs = await window.fleetRentalBot.checkBonusDemand(profile, batch);
       if (!current()) return;
-      const latest = new Map(active().map(({ listing }) => [listing.contractAddress, listing.demand?.revision]));
+      const latest = new Map(active(true).map(({ listing }) => [listing.contractAddress, listing.demand?.revision]));
       for (const proof of proofs) {
         if (latest.get(proof.contract) === proof.revision && revisions.get(proof.contract) === proof.revision) {
           bonusMarket.demand.set(proof.contract, proof);

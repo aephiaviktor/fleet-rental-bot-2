@@ -947,9 +947,9 @@ ipcMain.handle('bonus:demand', async (event, profile, contracts) => {
     } };
     const saved = proofs[contract];
     if (saved?.revision === context.revision) return saved;
-    const diagnostic = await withRpcDeadline(AbortSignal.timeout(120_000), () => diagnoseBonusDemand(settings.rpcUrl, context));
+    const diagnostic = await withRpcDeadline(AbortSignal.timeout(120_000), () => diagnoseBonusDemand(settings.rpcUrl, context, saved?.diagnostic));
     const proof = { contract, revision: context.revision, diagnostic };
-    if (diagnostic.status === 'verified' || diagnostic.status === 'no-completed-period') {
+    if ((diagnostic.status === 'verified' && !diagnostic.historyPartial) || diagnostic.status === 'no-completed-period') {
       proofs[contract] = proof;
       changed = true;
     }
@@ -962,10 +962,13 @@ ipcMain.handle('bonus:demand', async (event, profile, contracts) => {
 ipcMain.handle('bonus:save', async (event, profile, configuration) => {
   await requireAephiaAccess();
   requireTrustedUpdaterRenderer(event);
-  const [{ saveBonusSettings }, settings] = await Promise.all([domainModule('bonus-store'), loadRuntimeSettings()]);
+  const [{ loadBonusSettings, saveBonusSettings }, settings] = await Promise.all([domainModule('bonus-store'), loadRuntimeSettings()]);
   if (!profile || profile !== settings.playerProfile) throw new Error('The active Player Profile changed. Reload Bonus Strategy.');
-  const saved = await saveBonusSettings(app.getPath('userData'), profile, configuration);
-  refreshBonusStrategy();
+  const directory = app.getPath('userData');
+  const previous = await loadBonusSettings(directory, profile);
+  const saved = await saveBonusSettings(directory, profile, configuration);
+  // Min rate/d controls discovery only. Keep the current FCFS poll and timer intact.
+  if (JSON.stringify(previous.rules) !== JSON.stringify(saved.rules)) refreshBonusStrategy();
   return saved;
 });
 
@@ -1184,7 +1187,7 @@ ipcMain.handle('earnings:claim', async event => {
       const { response } = await dialog.showMessageBox(mainWindow, {
         type: 'question', buttons: ['Cancel', 'Claim ATLAS'], defaultId: 0, cancelId: 0, noLink: true,
         title: 'Claim ATLAS', message: `Claim the full balance of ${amount} ATLAS?`,
-        detail: `Destination bot wallet (${INSTANCE.instance})\n${wallet}\n\nSRSLY transfers all available refunds and bonuses at execution. The borrower account stays open. A SOL network fee applies. No Sender tip.`,
+        detail: `Destination hot wallet (${INSTANCE.instance})\n${wallet}\n\nSRSLY transfers all available refunds and bonuses at execution. The borrower account stays open. A SOL network fee applies. No Sender tip.`,
       });
       return response === 1;
     });
@@ -1220,7 +1223,7 @@ ipcMain.handle('earnings:load', async (_event, refresh = false) => {
     }
     try { error = await earningsRefreshes.get(key); } catch { error = true; }
   }
-  const report = readAtlasEarnings(file, settings.playerProfile);
+  const report = readAtlasEarnings(file, settings.playerProfile, undefined, hotWalletAddress(settings));
   const names = new Map(loadCachedRows(sharedDatabasePath(), INSTANCE.instance).flatMap(({ row }) =>
     row.snapshot.fleetName ? [[row.entry.contractAddress, row.snapshot.fleetName]] : []));
   if (refresh && !error) {

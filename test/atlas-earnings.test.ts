@@ -192,3 +192,28 @@ test('enriches legacy saved payout evidence with a read-only transaction lookup 
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('Claim history groups successful SRSLY withdrawals by transaction without changing earnings', async () => {
+  const {createHash} = await import('node:crypto');
+  const account = '11111111111111111111111111111111';
+  const data = Buffer.alloc(80);
+  createHash('sha256').update('event:BorrowerClaimed').digest().copy(data,0,0,8);
+  data.writeBigUInt64LE(22114780064000n,72);
+  const logs = [`Program ${PROGRAM} invoke [1]`,`Program data: ${data.toString('base64')}`,`Program ${PROGRAM} success`];
+  const tx = {slot:11,blockTime:1234,meta:{err:null,logMessages:logs},transaction:{message:{accountKeys:[account]}}};
+  const claims = historyEvidence(tx,'withdrawal');
+  assert.equal(claims[0].event.type,'BorrowerClaimed');
+  assert.deepEqual(historyEvidence({...tx,meta:{...tx.meta,err:'failed'}},'failed'),[]);
+  const cached = JSON.parse(JSON.stringify(claims,(_,v)=>typeof v==='bigint'?String(v):v));
+  const other = event(2,2,'other',{type:'BorrowerClaimed',amount:dust(5),borrower:'unknown'});
+  const recent = event(3,3,'next',{type:'BorrowerClaimed',amount:dust(2),borrower:wallet});
+  const report = calculateAtlasEarnings([...cached,...claims,other,recent,{...recent,index:1}],profile,scope,new Map(),account);
+  assert.deepEqual(report.claims,[
+    {signature:recent.signature,at:3*DAY,amount:4},
+    {signature:'withdrawal',at:1234000,amount:221147.80064},
+  ]);
+  assert.equal(report.rows.length,0);
+  assert.equal(report.totalBonusAtlas,null);
+  assert.equal(report.aprPct,null);
+  assert.deepEqual(calculateAtlasEarnings(cached,profile,scope).claims,[]);
+});

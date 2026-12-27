@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diagnoseBonusDemand, lastReservationDemand } from '../src/bonus-demand.js';
+import { bonusDemandContext, diagnoseBonusDemand, lastReservationDemand, periodOutbids } from '../src/bonus-demand.js';
 import type { HistoryEvidence } from '../src/history-backfill.js';
 
 const contract = 'contract';
@@ -77,4 +77,71 @@ test('separates incomplete history from RPC failures', async t => {
   globalThis.fetch = async () => new Response(null, { status: 503 });
   const failed = await diagnoseBonusDemand('https://demand.test', { contractAddress, revision: 'error', createdAt: 1 });
   assert.equal(failed.status, 'rpc-error');
+});
+
+test('outbids count only distinct-wallet ATLAS takeovers in the rental window', () => {
+  const bid = (at:number, borrower:string, bidAtlas:bigint, bidPoints=0n) =>
+    event('ReservationPlaced',at,{rentalState:'queue',borrower,bidAtlas,bidPoints});
+  const bump = (at:number, displacedBorrower:string, newBorrower:string, newBidAtlas:bigint, newBidPoints=0n) =>
+    event('ReservationKnockedOff',at,{rentalState:'queue',displacedBorrower,newBorrower,newBidAtlas,newBidPoints});
+  const history = [accepted(),bid(110,'a',1756320000000n),bump(120,'a','b',15000000000000n),
+    bid(120,'b',15000000000000n),bump(130,'b','b',16000000000000n),
+    bid(130,'b',16000000000000n),bump(140,'b','c',0n,200n),bid(140,'c',0n,200n),
+    bump(150,'c','a',100000000n),bid(150,'a',100000000n),bump(1000,'a','b',30000000000000n),close()].reverse();
+  assert.deepEqual(periodOutbids(contract,lastReservationDemand(contract,history)!,history),
+    {count:1,total:132436.8,maximum:132436.8,closeSignature:'signature'});
+});
+
+test('three completed periods keep last-period demand separate and reuse overlapping history',async t=>{
+  const {createHash}=await import('node:crypto');
+  const {NEXT_GEN_SRSLY_PROGRAM_ID:program}=await import('../src/model.js');
+  const original=globalThis.fetch;
+  t.after(()=>{globalThis.fetch=original;});
+  const contractAddress='11111111111111111111111111111111';
+  const ctx={contractAddress,createdAt:1,revision:'three'};
+  const logs=(name:string,size:number,start=0)=>{
+    const data=Buffer.alloc(size+8);
+    createHash('sha256').update('event:'+name).digest().copy(data,0,0,8);
+    if(start){
+      data.writeBigInt64LE(BigInt(start),data.length-16);
+      data.writeBigInt64LE(BigInt(start+100),data.length-8);
+    }
+    return 'Program data: '+data.toString('base64');
+  };
+  const epoch=1790000000;
+  let top=400;
+  const reads:number[]=[];
+  globalThis.fetch=async(_,init)=>{
+    const {id,method,params}=JSON.parse(String(init?.body));
+    const reply=(result:unknown)=>Response.json({jsonrpc:'2.0',id,result});
+    if(method==='getSignaturesForAddress')return reply([top,top-100,top-200,top-300,top-400].map(blockTime=>({
+      blockTime:epoch+blockTime,signature:String(blockTime),err:null,slot:blockTime,
+    })));
+    const blockTime=Number(params[0]);
+    reads.push(blockTime);
+    return reply({blockTime:epoch+blockTime,slot:blockTime,meta:{err:null,logMessages:[`Program ${program} invoke [1]`,
+      logs('RentalClosed',120),logs('RentalAccepted',138,epoch+blockTime),`Program ${program} success`]}});
+  };
+  const saved=await diagnoseBonusDemand('https://demand.test',ctx);
+  assert.ok(saved.status==='verified');
+  assert.equal(saved.start,epoch+300);
+  assert.deepEqual(saved.outbids?.map(p=>p.closeSignature),['400','300','200']);
+  assert.deepEqual(reads,[400,300,200,100]);
+  top=500;
+  reads.length=0;
+  const next=await diagnoseBonusDemand('https://demand.test',{...ctx,revision:'four'},saved);
+  assert.ok(next.status==='verified');
+  assert.deepEqual(next.outbids?.map(p=>p.closeSignature),['500','400','300']);
+  assert.deepEqual(reads,[500,400]);
+});
+
+test('demand and outbids only roll over with a new rental or contract', () => {
+  const revision = (startTime: number, endTime: number, staleSince: number, createdAt = 1) =>
+    bonusDemandContext({
+      contract: { address: contract, data: { createdAt, staleSince } },
+      activeRental: { data: { borrower, startTime, endTime } },
+    } as unknown as Parameters<typeof bonusDemandContext>[0]).revision;
+  assert.equal(revision(10, 20, 1), revision(10, 30, 2));
+  assert.notEqual(revision(10, 20, 1), revision(20, 30, 1));
+  assert.notEqual(revision(10, 20, 1), revision(10, 20, 1, 2));
 });

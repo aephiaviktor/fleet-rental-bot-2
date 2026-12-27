@@ -53,7 +53,7 @@ async function checkPending(settings: Settings) {
     outcome = 'Claim expired without confirmation.';
   else return { signature:item.signature, message:'Claim pending. Refresh earnings to check again.', pending:true };
   pending.delete(settings.walletAddress);
-  return { signature:item.signature, message:outcome, pending:false };
+  return { signature:item.signature, message:outcome, pending:false, confirmed:!!status && !status.err };
 }
 
 export async function readClaim(settings: Settings) {

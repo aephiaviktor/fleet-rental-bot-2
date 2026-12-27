@@ -38,12 +38,20 @@ test('restores market rows, verified zero demand, and newer FCFS observations fo
   const cache: BonusMarketCacheData = {
     market: { faction: 'MUD', fetchedAtMs: endsAt - 60_000, rows: [row] },
     proofs: { [contractAddress]: { contract: contractAddress, revision: demand.revision,
-      diagnostic: { status: 'verified', transactionsScanned: 10, wallets: 0, bids: [], start: 10, end: 20, closedAt: 20, closeSignature: 'test-signature' } } },
+      diagnostic: { status: 'verified', outbids:[{closeSignature:'test-signature',count:0,total:0,maximum:0}], transactionsScanned: 10, wallets: 0, bids: [], start: 10, end: 20, closedAt: 20, closeSignature: 'test-signature' } } },
     observations: { [contractAddress]: { ...row, faction: 'MUD', checkedAtMs: endsAt + 10_000,
       endsAtMs: endsAt + 86_400_000, position: 'ours', demand: { ...demand, revision: 'new-rental' } } },
   };
   await saveBonusMarketCache(directory, key, cache);
   assert.deepEqual(await loadBonusMarketCache(directory, key), cache);
+  demand.revision = '1:2:wallet:10:30';
+  cache.proofs[contractAddress].revision = '1:3:wallet:10:20';
+  cache.observations[contractAddress].demand.revision = '1:4:wallet:30:50';
+  await saveBonusMarketCache(directory, key, cache);
+  const restored = await loadBonusMarketCache(directory, key);
+  assert.equal(restored.market?.rows[0].demand.revision, '1:wallet:10');
+  assert.equal(restored.proofs[contractAddress].revision, '1:wallet:10');
+  assert.equal(restored.observations[contractAddress].demand.revision, '1:wallet:30');
   for (const otherKey of [bonusMarketCacheKey(wallet, wallet, rpcUrl), bonusMarketCacheKey(profile, profile, rpcUrl),
     bonusMarketCacheKey(profile, wallet, 'https://other.example.test')]) {
     assert.equal((await loadBonusMarketCache(directory, otherKey)).market, null);

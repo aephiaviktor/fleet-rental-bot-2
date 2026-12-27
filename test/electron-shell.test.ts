@@ -336,19 +336,24 @@ test('ATLAS Earned places both bids between locked ATLAS and bonus and displays 
     replaceChildren() { this.children.length = 0; }
     setAttribute() {}
   }
-  const elements = new Map(['earnings-total', 'earnings-apr', 'earnings-body', 'earnings-status'].map(id => [id, new Element()]));
+  const elements = new Map(['earnings-total', 'earnings-apr', 'earnings-body', 'earnings-status', 'claim-history-body', 'claim-history-table', 'claim-history-status'].map(id => [id, new Element()]));
   const numberFormatter = renderer.slice(renderer.indexOf('const n='), renderer.indexOf('\n'));
   const source = renderer.slice(renderer.indexOf('function renderAtlasEarnings'), renderer.indexOf('async function showAtlasEarnings'));
   const render = runInNewContext(`${numberFormatter}\n${source}\nrenderAtlasEarnings;`, {
     $: (id: string) => elements.get(id), el: (_tag: string, value: string) => new Element(value),
     RulesDisplay: { utc: () => '2026-10-29 17:04:31 UTC' }, heldTime: () => '2d',
   });
-  render({ configured: true, totalBonusAtlas: 218.9781, aprPct: 42.1234, verifiedCount: 1, aprCount: 1, rows: [{
+  render({ configured: true, claims:[{at:1234,amount:221147.80064,signature:'claim-signature'}], totalBonusAtlas: 218.9781, aprPct: 42.1234, verifiedCount: 1, aprCount: 1, rows: [{
     fleetName: 'TPT-M', atlasLocked: 49945.1234, myBid: { amount: 12.3456, currency: 'Points' },
     challengerBid: { amount: 2404.129, currency: 'ATLAS' }, bonusAtlas: 218.9781, aprPct: 42.1234,
     bidCostSol: 0.0002053, solFeesAtlas: 161.3544, netProfitAtlas: 57.6237,
   }] });
   const formatted = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  assert.match(html,/Claimable Atlas Hot wallet/);
+  const cells = elements.get('claim-history-body')!.children[0].children;
+  assert.equal(cells[0].textContent,'2026-10-29 17:04:31');
+  assert.equal(cells[1].textContent,formatted(221147.80064));
+  assert.equal(cells[2].children[0].textContent,'View on Solscan');
   assert.equal(elements.get('earnings-total')!.textContent, `${formatted(218.9781)} ATLAS`);
   assert.equal(elements.get('earnings-apr')!.textContent, `${formatted(42.1234)}%`);
   assert.deepEqual(elements.get('earnings-body')!.children[0].children.slice(3).map(cell => cell.textContent), [
@@ -434,9 +439,9 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   const clickSort = (column: string) => head.onclick({
     target: { closest: () => ({ dataset: { bonusSort: column }, parentElement: headers.get(column)! }) },
   });
-  const demand = new Map<string, { revision?: string; diagnostic: { status: string; wallets?: number } }>([['incomplete', { diagnostic: { status: 'incomplete-history' } }],
-    ['zero', { diagnostic: { status: 'verified', wallets: 0 } }], ['three', { diagnostic: { status: 'verified', wallets: 3 } }],
-    ['twelve', { diagnostic: { status: 'verified', wallets: 12 } }]]);
+  const demand = new Map<string, { revision?: string; diagnostic: { status: string; wallets?: number; outbids?: {count:number;total:number;maximum:number}[] } }>([['incomplete', { diagnostic: { status: 'incomplete-history' } }],
+    ['zero', { diagnostic: { status: 'verified', wallets: 0 } }], ['three', { diagnostic: { status: 'verified', wallets: 3, outbids:[{count:2,total:100,maximum:90},{count:1,total:20,maximum:20}] } }],
+    ['twelve', { diagnostic: { status: 'verified', wallets: 12, outbids:[{count:1,total:60,maximum:60}] } }]]);
   const now = Date.now();
   const rows = [['unchecked', 3500], ['incomplete', 3500], ['zero', 3500], ['three', 3500], ['twelve', 3500], ['below-rate', 2999],
     ['waiting', 3500, null], ['expired', 3500, now - 1]]
@@ -466,7 +471,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   render();
   const body = elements.get('bonus-body') as Element;
   const rendered = body.children.map(row => [row.children[0].textContent,
-    (row.children.at(-1)?.children[0] ?? row.children.at(-1))?.textContent]);
+    (row.children[10]?.children[0] ?? row.children[10])?.textContent]);
   assert.deepEqual(rendered, [['incomplete', 'History incomplete'], ['three', '3 wallets'], ['twelve', '12 wallets'],
     ['unchecked', '—'], ['zero', '0 wallets']]);
   const statusOf = (name: string) => body.children.find(row => row.children[0].textContent === name)!.children[9].children;
@@ -475,6 +480,11 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   assert.match(statusOf('three')[1].textContent, /^Next FCFS check in /);
   assert.equal(statusOf('unchecked')[0].textContent, 'Reservation available');
   const fleetOrder = () => body.children.map(row => row.children[0].textContent);
+  clickSort('avgOutbid');
+  assert.deepEqual(fleetOrder().slice(0,2), ['twelve','three']);
+  clickSort('maxOutbid');
+  assert.equal(fleetOrder()[0],'three');
+  assert.deepEqual(body.children[0].children.slice(11).map(cell=>cell.textContent),['40','90']);
   clickSort('wallets');
   assert.equal(headers.get('duration')!.attributes.has('aria-sort'), false);
   assert.equal(headers.get('wallets')!.attributes.get('aria-sort'), 'descending');
@@ -505,7 +515,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   render();
   assert.ok(fleetOrder().includes('zero'));
   assert.equal(statusOf('zero')[0].textContent, 'Other bid is holding');
-  const demandForZero = () => body.children.find(row => row.children[0].textContent === 'zero')!.children.at(-1)!;
+  const demandForZero = () => body.children.find(row => row.children[0].textContent === 'zero')!.children[10]!;
   assert.equal(demandForZero().textContent, '—');
   demand.set('zero', { revision: 'new-period', diagnostic: { status: 'verified', wallets: 0 } });
   render();
@@ -576,4 +586,57 @@ test('Bonus Strategy reuses market and verified demand until their refresh condi
   assert.ok(fallback.error);
   assert.equal(fallback.fetchedAtMs, refreshed.fetchedAtMs);
   assert.equal(fallback.rows[0].contractAddress, 'fleet');
+});
+
+test('threshold edits skip newly hidden fleets and reuse in-flight outbid results when shown again', async () => {
+  const renderer = await readFile('ui/app.js', 'utf8');
+  const source = renderer.slice(renderer.indexOf('function activeBonusListings('), renderer.indexOf('function renderBonusStrategy('))
+    + renderer.slice(renderer.indexOf('async function checkBonusDemand('), renderer.indexOf('async function showBonusStrategy('));
+  const rows = [1000, 2000, 3000].map(rate => ({
+    rate, contractAddress: String(rate), endsAtMs: Date.now() + 60000, demand: { revision: 'one' },
+  }));
+  const configuration = { minimumRateAtlasPerDay: 1000, rules: [] };
+  const calls: string[] = [];
+  const check = runInNewContext(source + '\ncheckBonusDemand', {
+    $: () => ({ hidden: false }), S: { settings: { rpcUrl: 'rpc', playerProfile: 'p', hotWalletAddress: 'w', rpcRequestsPerSecond: 1 } },
+    bonusMarket: { profile: 'p', rpcUrl: 'rpc', walletAddress: 'w', report: { rows }, demand: new Map() },
+    bonusStrategy: { profile: 'p', configuration }, latestBonusStatus: null, bonusDemandRequest: null,
+    bonusDemandError: '', renderBonusStrategy() {},
+    window: { fleetRentalBot: { checkBonusDemand: async (_: string, contracts: string[]) => {
+      calls.push(...contracts);
+      if (calls.length === 1) configuration.minimumRateAtlasPerDay = 3000;
+      return contracts.map(contract => ({ contract, revision: rows.find(row => row.contractAddress === contract)!.demand.revision,
+        diagnostic: { status: 'verified', outbids: [] } }));
+    } } },
+  });
+  await check();
+  assert.deepEqual(calls, ['1000', '3000']);
+  configuration.minimumRateAtlasPerDay = 1000;
+  await check();
+  configuration.minimumRateAtlasPerDay = 3000;
+  await check();
+  configuration.minimumRateAtlasPerDay = 1000;
+  await check();
+  assert.deepEqual(calls, ['1000', '3000', '2000']);
+  rows[2].demand.revision = 'two';
+  await check();
+  assert.deepEqual(calls, ['1000', '3000', '2000', '3000']);
+});
+
+test('saving only the Bonus threshold leaves the FCFS scheduler alone', async () => {
+  const main = await readFile('electron/main.cjs', 'utf8');
+  const source = main.slice(main.indexOf("ipcMain.handle('bonus:save'"), main.indexOf("ipcMain.handle('sender:check'"));
+  let refreshes = 0;
+  const save = runInNewContext(source.replace("ipcMain.handle('bonus:save',", '('), {
+    requireAephiaAccess() {}, requireTrustedUpdaterRenderer() {}, app: { getPath: () => 'directory' },
+    loadRuntimeSettings: () => ({ playerProfile: 'p' }), refreshBonusStrategy: () => refreshes++,
+    domainModule: () => ({
+      loadBonusSettings: () => ({ minimumRateAtlasPerDay: 3000, rules: [] }),
+      saveBonusSettings: (_: string, profile: string, value: unknown) => value,
+    }),
+  });
+  await save(null, 'p', { minimumRateAtlasPerDay: 2000, rules: [] });
+  assert.equal(refreshes, 0);
+  await save(null, 'p', { minimumRateAtlasPerDay: 2000, rules: [{ contractAddress: 'fleet', fcfs: true }] });
+  assert.equal(refreshes, 1);
 });

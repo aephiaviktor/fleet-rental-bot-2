@@ -64,10 +64,13 @@
         <th scope="col"><button type="button" data-bonus-sort="fcfsEnabled">FCFS</button></th>
         <th scope="col"><button type="button" data-bonus-sort="detail">Status</button></th>
         <th scope="col"><button type="button" data-bonus-sort="wallets">Demand · last period</button></th>
+        <th scope="col"><button type="button" data-bonus-sort="avgOutbid">Avg outbid · 3 periods</button></th>
+        <th scope="col"><button type="button" data-bonus-sort="maxOutbid">Max outbid · 3 periods</button></th>
       </tr></thead>
       <tbody id="bonus-body"></tbody>
     </table>
   </div>
+  <p class="earnings-note">Outbids measure ATLAS increases between different wallets over the last three completed periods. Hover for sample size. A dash means no comparable bids or unavailable history. * Partial history.</p>
   <p class="earnings-note">Max bid caps the premium. ATLAS to lock includes the prepaid rent. A bid still holding at handover becomes a paid rental.</p>
 </section><section id="history-panel" class="panel" hidden><div class="panel-toolbar"><div><h2>Rental History</h2><p id="history-coverage">Observed rentals plus accepted-rental transaction backfill for current profile wallets. Queued bids alone are not successful rentals.</p></div><button id="refresh-history" type="button">Refresh history</button></div><p id="history-status" role="status"></p><div class="rules-table-scroll"><table class="rules-table"><thead><tr id="history-head"></tr></thead><tbody id="history-body"></tbody></table></div><p class="zero-bid-note">*Zero bids are shown as Points by assumption. The recorded on-chain bid fields do not distinguish 0 Points from 0 ATLAS.</p><p>All-in/d is scheduled base rent plus the ATLAS winning bid spread over the rental duration; point bids remain separate. Points shows verified earned rewards only, otherwise —. Rent total is available as an optional column. Backfilled times use transaction block time; unavailable historical amounts are shown as —. Main/Bot/Other describe the borrower wallet, not necessarily the transaction fee payer.</p></section>
 <section id="earnings-panel" class="panel app-panel" hidden aria-labelledby="earnings-title">
@@ -79,7 +82,7 @@
     <div><dt>Total defender bonus</dt><dd id="earnings-total">—</dd></div>
     <div><dt>Annualized yield (net APR)</dt><dd id="earnings-apr">—</dd></div>
     <div class="claim-card">
-      <dt>Claimable ATLAS · Bot wallet</dt>
+      <dt>Claimable Atlas Hot wallet</dt>
       <dd id="claim-balance">—</dd>
       <dd><button id="claim-atlas" type="button" disabled>Claim ATLAS</button></dd>
     </div>
@@ -93,6 +96,16 @@
     </table>
   </div>
   <p class="earnings-note">Bid fees include the network fee and recognized tips. The ATLAS equivalent uses the last Aephia SOL/USD and ATLAS/USD prices on the prior UTC day. Net APR uses rows with a verified bonus, priced bid fees, locked ATLAS, and a positive holding time.</p>
+  <section class="claim-history" aria-labelledby="claim-history-title">
+    <h3 id="claim-history-title">Claim history</h3>
+    <p class="earnings-note" id="claim-history-status" role="status">Loading claims…</p>
+    <div class="rules-table-scroll">
+      <table class="rules-table" id="claim-history-table" hidden>
+        <thead><tr><th scope="col">Claimed at (UTC)</th><th scope="col">Amount (ATLAS)</th><th scope="col">Transaction</th></tr></thead>
+        <tbody id="claim-history-body"></tbody>
+      </table>
+    </div>
+  </section>
 </section></main></div>
 <div id="settings-overlay" class="drawer-overlay" hidden><aside class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="settings-title"><form id="settings-form" class="settings-form"><div class="drawer-header"><div><p class="eyebrow">Profile</p><h2 id="settings-title">Settings</h2></div><button id="close-settings" class="icon-button" type="button" aria-label="Close settings">×</button></div><section><h3>Profile</h3><label>Aephia API key<input id="settings-api-key" type="password" autocomplete="new-password" spellcheck="false"><small id="aephia-key-status">Valid and stored securely</small></label><label>Player Profile<input id="settings-profile" type="text" maxlength="44" autocomplete="off" spellcheck="false"></label></section><section><h3>Signing wallet</h3><label>Hot Wallet Secret<input id="settings-hot-wallet-secret" type="password" autocomplete="new-password" spellcheck="false"><small id="hot-wallet-secret-status">No wallet stored</small></label><div class="limiter-summary"><span>Derived hot-wallet address</span><strong id="hot-wallet-address">—</strong></div><button id="remove-hot-wallet" type="button">Remove stored wallet</button><small>Stored with OS-backed encryption. Used to sign bids on fleets with LCFS or FCFS enabled.</small></section><section><h3>Fleet RPC pacing</h3><label>Requests per second<input id="settings-rpc-rate" required type="number" min="1" max="10" step="1"><small>Shared across MUD / ONI / UST. New setups use 10 requests/sec.</small></label><label class="switch-row"><input id="hide-sensitive-data" type="checkbox" checked><span>Hide sensitive data (RPC URL)</span></label><div class="limiter-summary"><span>Limiter</span><strong id="limiter-source">Checking…</strong><small id="limiter-state-path"></small></div><label>Fleet Rental Bot 2 RPC URL<input id="settings-rpc" required type="url" autocomplete="off"><small>This dedicated RPC account is not shared with the general limiter.</small></label><label>Helius project API key<input id="settings-helius-key" type="password" autocomplete="new-password" spellcheck="false"><small>Sender uses the key from your Helius RPC URL first. This field is a fallback for URLs without a Helius key.</small></label>
 <div id="sender-access" role="status" aria-live="polite"></div>

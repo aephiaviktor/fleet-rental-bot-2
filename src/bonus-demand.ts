@@ -13,11 +13,12 @@ export interface BonusDemandContext {
 }
 
 export function bonusDemandContext(snapshot: ContractSnapshot): BonusDemandContext {
-  const { createdAt, staleSince } = snapshot.contract.data;
+  const { createdAt } = snapshot.contract.data;
   const active = snapshot.activeRental?.data;
   return {
     contractAddress: snapshot.contract.address,
-    revision: `${createdAt}:${staleSince}:${active?.borrower ?? ''}:${active?.startTime ?? ''}:${active?.endTime ?? ''}`,
+    // Editing the current deadline cannot change the completed periods.
+    revision: `${createdAt}:${active?.borrower ?? ''}:${active?.startTime ?? ''}`,
     createdAt: Number(createdAt),
   };
 }
@@ -37,8 +38,17 @@ interface DemandWindow {
   bids: DemandBid[];
 }
 
+interface OutbidPeriod {
+  closeSignature: string;
+  count: number;
+  total: number;
+  maximum: number;
+}
+
+type Evidence = { event: AuditEvent; at: number };
+
 export type BonusDemandDiagnostic = { transactionsScanned: number } & (
-  | ({ status: 'verified' } & DemandWindow)
+  | ({ status: 'verified'; outbids?: OutbidPeriod[]; historyPartial?: boolean } & DemandWindow)
   | { status: 'no-completed-period' | 'incomplete-history' | 'rpc-error' | 'state-unavailable'; detail: string }
 );
 
@@ -75,6 +85,30 @@ export function lastReservationDemand(contract: string, evidence: Iterable<{ eve
   return undefined;
 }
 
+// Replay the verified window forward. A placement alone is not proof of an outbid.
+export function periodOutbids(contract: string, window: DemandWindow, history: Evidence[]): OutbidPeriod {
+  let previous: Extract<AuditEvent, { type:'ReservationPlaced' }> | undefined;
+  let count = 0, total = 0n, maximum = 0n;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const { event, at } = history[i];
+    if (!('contract' in event) || event.contract !== contract || at < window.start * 1000 || at >= window.end * 1000) continue;
+    if (event.type === 'ReservationPlaced') previous = event;
+    if (event.type === 'ReservationForceClosed' || event.type === 'RentalCancelled' && event.rentalState === previous?.rentalState)
+      previous = undefined;
+    if (event.type !== 'ReservationKnockedOff') continue;
+    const prior = previous;
+    previous = undefined;
+    if (!prior || prior.rentalState !== event.rentalState || prior.borrower !== event.displacedBorrower
+      || prior.borrower === event.newBorrower || prior.bidPoints !== 0n || event.newBidPoints !== 0n
+      || prior.bidAtlas <= 0n || event.newBidAtlas <= prior.bidAtlas) continue;
+    const increase = event.newBidAtlas - prior.bidAtlas;
+    count++;
+    total += increase;
+    if (increase > maximum) maximum = increase;
+  }
+  return { closeSignature:window.closeSignature, count, total:Number(total)/1e8, maximum:Number(maximum)/1e8 };
+}
+
 function getRpcFailureDetail(error: unknown): string {
   const { name, message } = error instanceof Error ? error : { name: '', message: '' };
   if (name === 'TimeoutError' || name === 'AbortError') return 'RPC history check timed out.';
@@ -82,12 +116,17 @@ function getRpcFailureDetail(error: unknown): string {
   return 'RPC request failed while reading transaction history.';
 }
 
-async function readLastReservationDemand(rpcUrl: string, context: BonusDemandContext): Promise<BonusDemandDiagnostic> {
+async function readLastReservationDemand(rpcUrl: string, context: BonusDemandContext, saved?: BonusDemandDiagnostic): Promise<BonusDemandDiagnostic> {
   const rpc = createSolanaRpc(rpcUrl);
   const contract = address(context.contractAddress);
-  const evidence: { event: AuditEvent; at: number }[] = [];
+  const evidence: Evidence[] = [];
+  let latest: DemandWindow | undefined;
+  const outbids: OutbidPeriod[] = [];
+  const previous = saved?.status === 'verified' && !saved.historyPartial ? saved.outbids : undefined;
   let transactionsScanned = 0;
-  const incomplete = (detail: string): BonusDemandDiagnostic => ({ status: 'incomplete-history', detail, transactionsScanned });
+  const verified = (historyPartial = false): BonusDemandDiagnostic =>
+    ({ status:'verified', ...latest!, outbids, historyPartial, transactionsScanned });
+  const incomplete = (detail: string): BonusDemandDiagnostic => latest ? verified(true) : ({ status: 'incomplete-history', detail, transactionsScanned });
   let before: Parameters<typeof rpc.getTransaction>[0] | undefined;
   try {
     for (let page = 0; page < 6; page += 1) {
@@ -105,14 +144,33 @@ async function readLastReservationDemand(rpcUrl: string, context: BonusDemandCon
         const logs = tx.meta.logMessages;
         if (!logs || logs.includes('Log truncated')) return incomplete('A historical transaction has missing or truncated logs.');
         const events = parseAnchorEvents(logs, NEXT_GEN_SRSLY_PROGRAM_ID, tx.slot, item.signature);
-        evidence.push(...events.reverse().map(event => ({ event, at: Number(blockTime) * 1_000 })));
-        const result = lastReservationDemand(context.contractAddress, evidence);
-        if (result === null) {
-          return { status: 'no-completed-period', detail: 'History reached contract creation without a rental close.', transactionsScanned };
-        }
-        if (result) return { status: 'verified', ...result, transactionsScanned };
-        if (events.some(event => (event.type === 'ContractCreated' || event.type === 'ContractClosed') && event.contract === contract)) {
-          return incomplete('Reached a contract lifecycle boundary before the previous rental period could be verified.');
+        for (const event of events.reverse()) {
+          if (!('contract' in event) || event.contract !== contract) continue;
+          if (event.type === 'RentalClosed' && previous) {
+            // Closed windows are immutable. Reuse the overlapping part after a handover.
+            if (latest && previous[0]?.closeSignature === event.signature) {
+              outbids.push(...previous.slice(0, 3 - outbids.length));
+              return verified();
+            }
+            if (!latest && saved?.status === 'verified' && saved.closeSignature === event.signature)
+              return { ...saved, transactionsScanned };
+          }
+          evidence.push({ event, at:Number(blockTime) * 1000 });
+          if (event.type === 'RentalAccepted') {
+            const result = lastReservationDemand(contract, evidence);
+            if (!result) continue;
+            latest ??= result;
+            outbids.push(periodOutbids(contract, result, evidence));
+            if (outbids.length === 3) return verified();
+            evidence.length = 0;
+          }
+          if (event.type === 'ContractCreated' || event.type === 'ContractClosed') {
+            if (lastReservationDemand(contract, evidence) === null) {
+              if (latest) return verified();
+              return { status:'no-completed-period', detail:'History reached contract creation without a rental close.', transactionsScanned };
+            }
+            return incomplete('Reached a contract boundary before the rental period could be verified.');
+          }
         }
       }
       if (signatures.length < 100) {
@@ -124,6 +182,7 @@ async function readLastReservationDemand(rpcUrl: string, context: BonusDemandCon
     }
     return incomplete('The required rental events are beyond the 600-signature history limit.');
   } catch (error) {
+    if (latest) return verified(true);
     return { status: 'rpc-error', detail: getRpcFailureDetail(error), transactionsScanned };
   }
 }
@@ -135,14 +194,16 @@ interface CachedDemand {
 }
 const cachedDemand = new Map<string, CachedDemand>();
 
-export function diagnoseBonusDemand(rpcUrl: string, context: BonusDemandContext): Promise<BonusDemandDiagnostic> {
+export function diagnoseBonusDemand(rpcUrl: string, context: BonusDemandContext, saved?: BonusDemandDiagnostic): Promise<BonusDemandDiagnostic> {
   const key = `${rpcUrl}|${context.contractAddress}`;
   const cached = cachedDemand.get(key);
   if (cached?.revision === context.revision && cached.expiresAt > Date.now()) return cached.result;
   const item = {
     revision: context.revision, expiresAt: Infinity,
-    result: readLastReservationDemand(rpcUrl, context).then(result => {
-      item.expiresAt = Date.now() + (result.status === 'verified' ? 60 * 60_000 : 15_000);
+    result: readLastReservationDemand(rpcUrl, context, saved).then(result => {
+      if (result.status !== 'no-completed-period' && !(result.status === 'verified' && !result.historyPartial)) {
+        item.expiresAt = Date.now() + (result.status === 'verified' ? 60 * 60_000 : 15_000);
+      }
       return result;
     }),
   };

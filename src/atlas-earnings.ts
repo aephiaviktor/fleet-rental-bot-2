@@ -136,6 +136,7 @@ export interface AtlasEarningsRow {
 }
 
 export interface AtlasEarningsReport {
+  claims: { signature: string; at: number; amount: number }[];
   rows: AtlasEarningsRow[];
   totalBonusAtlas: number | null;
   aprPct: number | null;
@@ -164,7 +165,8 @@ function annualized(profit: bigint, atlasUnitMs: bigint): number | null {
 
 /** Rebuild each contract's queue from saved confirmed evidence. State addresses can be reused. */
 export function calculateAtlasEarnings(events: HistoryEvidence[], profile: string, wallets: readonly string[],
-  atlasPerSol: ReadonlyMap<number, number> = new Map()): AtlasEarningsReport {
+  atlasPerSol: ReadonlyMap<number, number> = new Map(), hotWallet = ''): AtlasEarningsReport {
+  const claimed = new Map<string, { at:number; amount:bigint }>();
   const walletSet = new Set(wallets);
   const rows: AtlasEarningsRow[] = [];
   const pending = new Map<string, HistoryEvidence>();
@@ -173,8 +175,19 @@ export function calculateAtlasEarnings(events: HistoryEvidence[], profile: strin
   let total = 0n, pooledProfit = 0n, pooledCapitalTime = 0n, aprCount = 0, verifiedCount = 0;
   for (const e of events) {
     const id = `${e.signature}:${e.index}`;
-    if (!e.event?.contract || !e.signature || !Number.isSafeInteger(e.slot) || !Number.isSafeInteger(e.at) || e.at <= 0 || seen.has(id)) continue;
+    if (!e.event || !e.signature || !Number.isSafeInteger(e.slot) || !Number.isSafeInteger(e.at) || e.at <= 0 || seen.has(id)) continue;
     seen.add(id);
+    // Claims are wallet events, independent of any fleet or reservation lifecycle.
+    if (e.event.type === 'BorrowerClaimed') {
+      const borrower = e.event.borrower;
+      const amount = units(e.event.amount);
+      if (borrower && (walletSet.has(borrower) || borrower === hotWallet) && amount) {
+        const previous = claimed.get(e.signature);
+        claimed.set(e.signature, { at:e.at, amount:(previous?.amount ?? 0n) + amount });
+      }
+      continue;
+    }
+    if (!e.event.contract) continue;
     const byContract = bySlot.get(e.slot) ?? new Map();
     const group = byContract.get(e.event.contract) ?? [];
     group.push(e);
@@ -258,7 +271,10 @@ export function calculateAtlasEarnings(events: HistoryEvidence[], profile: strin
     }
   }
   rows.sort((a, b) => b.outbidAtMs - a.outbidAtMs || a.id.localeCompare(b.id));
-  return { rows, totalBonusAtlas: verifiedCount === 0 ? null : Number(total) / ATLAS_SCALE,
+  const claims = [...claimed].map(([signature, claim]) => ({
+    signature, at:claim.at, amount:Number(claim.amount) / ATLAS_SCALE,
+  })).sort((a,b) => b.at - a.at || a.signature.localeCompare(b.signature));
+  return { rows, claims, totalBonusAtlas: verifiedCount === 0 ? null : Number(total) / ATLAS_SCALE,
     aprPct: annualized(pooledProfit, pooledCapitalTime), aprCount, verifiedCount };
 }
 
@@ -273,7 +289,7 @@ export function recordEarningsWalletScope(file: string, profile: string, wallets
   } finally { db.close(); }
 }
 
-export function readAtlasEarnings(file: string, profile: string, wallets?: readonly string[]): AtlasEarningsReport {
+export function readAtlasEarnings(file: string, profile: string, wallets?: readonly string[], hotWallet = ''): AtlasEarningsReport {
   if (!profile || !existsSync(file)) return calculateAtlasEarnings([], profile, wallets ?? []);
   const db = new DatabaseSync(file, { readOnly: true });
   try {
@@ -284,6 +300,6 @@ export function readAtlasEarnings(file: string, profile: string, wallets?: reado
     const scope = scopeTable && wallets === undefined
       ? JSON.parse(String(db.prepare('SELECT payload FROM history_earnings_wallets WHERE profile=?').get(profile)?.payload || '[]')) as string[]
       : [];
-    return calculateAtlasEarnings(events, profile, wallets ?? scope, readEarningsRates(db));
+    return calculateAtlasEarnings(events, profile, wallets ?? scope, readEarningsRates(db), hotWallet);
   } finally { db.close(); }
 }

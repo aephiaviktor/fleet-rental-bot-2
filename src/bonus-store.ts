@@ -91,9 +91,20 @@ async function writeJson(file: string, value: unknown): Promise<void> {
 export async function loadBonusMarketCache(directory: string, key: string): Promise<BonusMarketCacheData> {
   const saved = await readJson<BonusMarketCacheData>(path.join(directory, 'bonus-market-v1', `${key}.json`)).catch(() => undefined);
   const market = saved?.market;
+  // Migrate revisions that also included staleSince and the current rental deadline.
+  const migrate = (item?: { revision: string }) => {
+    if (typeof item?.revision !== 'string') return;
+    const parts = item.revision.split(':');
+    if (parts.length === 5) item.revision = [parts[0], parts[2], parts[3]].join(':');
+  };
+  if (Array.isArray(market?.rows)) for (const row of market.rows) migrate(row.demand);
+  for (const row of Object.values(saved?.observations ?? {})) migrate(row.demand);
+  for (const proof of Object.values(saved?.proofs ?? {})) migrate(proof);
   return {
     market: market && Array.isArray(market.rows) && Number.isSafeInteger(market.fetchedAtMs) ? market : null,
-    proofs: saved?.proofs ?? {},
+    // Older diagnostics contain only the wallet count. Preserve the market and FCFS cache.
+    proofs: Object.fromEntries(Object.entries(saved?.proofs ?? {}).filter(([, proof]) =>
+      proof.diagnostic.status !== 'verified' || Array.isArray(proof.diagnostic.outbids))),
     observations: saved?.observations ?? {},
   };
 }

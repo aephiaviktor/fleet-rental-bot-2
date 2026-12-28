@@ -365,22 +365,23 @@ export async function executeLcfsAttempt(
   };
   const chainNow = () => now() + clockOffsetMs;
   const bonusMaximum = dependencies.bonusMaximumBidAtlas;
-  const bonusProofs = new Map<string, Promise<BonusProof>>();
+  // Early retries are complete by preparation. Never repeat history RPC on each closing tick.
+  let checkedIdentity: string | null | undefined;
+  let closingProof: BonusProof | undefined;
   let replacementReason: string | undefined;
   let replacementSubmitted = false;
   const planReservation = async (raw: ContractSnapshot, mapped: FleetContractSnapshot, position: WalletPosition, atMs: number) => {
     const identity = mapped.reservationIdentity;
     replacementReason = undefined;
+    if (identity !== checkedIdentity) {
+      checkedIdentity = identity;
+      closingProof = undefined;
+    }
     if (!replacementSubmitted && position.status === 'defending' && identity && bonusMaximum != null
       && dependencies.verifyShortBonusReservation) {
-      let verified = bonusProofs.get(identity);
-      if (!verified) {
-        verified = dependencies.verifyShortBonusReservation(raw, mapped).catch((): BonusProof => ({
-          verified: false, reason: 'Bonus reservation verification timed out or failed',
-        }));
-        bonusProofs.set(identity, verified);
-      }
-      const proof = await verified;
+      const proof = closingProof ??= await dependencies.verifyShortBonusReservation(raw, mapped).catch((): BonusProof => ({
+        verified: false, reason: 'Bonus reservation verification timed out or failed',
+      }));
       if (proof.verified) {
         const plan = planLcfsReservation(entry, mapped, position, atMs, { identity, maximumBidAtlas: bonusMaximum });
         if (plan.kind === 'ready' && plan.watchOnly) replacementReason = 'Bonus replacement exceeds the applicable bid cap';

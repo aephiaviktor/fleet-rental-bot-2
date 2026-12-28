@@ -223,7 +223,7 @@ function emitLcfsStatus(entryId, status, detail) {
 }
 
 function clearLcfsTimers() {
-  for (const timer of lcfsTimers.values()) clearTimeout(timer);
+  for (const cancel of lcfsTimers.values()) cancel();
   lcfsTimers.clear();
 }
 
@@ -422,8 +422,10 @@ async function pollBonusStrategy() {
 }
 
 async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntryIds = null) {
-  const [{ evaluateLcfsEligibility, executeLcfsAttempt, lcfsAttemptKey, lcfsSchedule }, state] = await Promise.all([
-    domainModule('lcfs'), readLcfsState(),
+  const [{ evaluateLcfsEligibility, executeLcfsAttempt, lcfsAttemptKey, lcfsSchedule }, state,
+    { createBonusVerification }, { verifyBonusReservation }, { appendLcfsDiagnostic }] = await Promise.all([
+    domainModule('lcfs'), readLcfsState(), domainModule('bonus-verification'), domainModule('bonus-bid-evidence'),
+    domainModule('lcfs-diagnostics'),
   ]);
   const attempted = new Set(state.attempts.map((attempt) => attempt.key));
   const eligibleKeys = new Set();
@@ -462,14 +464,41 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
     if (attempted.has(key) || lcfsTimers.has(key)) continue;
     const delay = Math.max(0, decision.prepareAtMs - nowMs);
     if (delay > 2_147_000_000) continue;
+    const directory = app.getPath('userData');
+    const historyFile = historyDatabasePath();
+    const verification = createBonusVerification(decision.prepareAtMs,
+      ({ raw, mapped, entry, settings }, stage) => verifyBonusReservation(raw, mapped, entry, settings, directory, historyFile,
+        lcfsSchedule(decision.plan.activeRentalEndsAtMs, settings.lcfsLeadTimeSeconds).prepareAtMs, stage),
+      detail => {
+        void appendLcfsDiagnostic(directory, { instance: INSTANCE.instance, version: app.getVersion(), key,
+          status: 'bonus-verification', detail }).catch(() => {});
+      });
+    verification.schedule(async stage => {
+      const [{ loadWatchlist }, { loadBonusSettings }, { loadRawContractSnapshot, mapContractSnapshot }] = await Promise.all([
+        domainModule('watchlist-store'), domainModule('bonus-store'), domainModule('protocol-snapshot'),
+      ]);
+      const current = (await loadWatchlist(watchlistPath())).entries.find(row => row.id === entry.id);
+      if (!current?.enabled || !current.canSafelyOperate || !current.lcfs || current.contractAddress !== entry.contractAddress) return null;
+      const config = await loadRuntimeSettings();
+      if (!config.useHeliusSender || !config.hotWalletSecret || !config.playerProfile) return null;
+      const rules = (await loadBonusSettings(directory, config.playerProfile)).rules;
+      if (!rules.some(rule => rule.contractAddress === current.contractAddress && rule.maximumBidAtlas > 0)) return null;
+      stage('reservation snapshot');
+      await requireAephiaAccess();
+      const raw = await loadRawContractSnapshot(current.contractAddress, config.rpcUrl);
+      const mapped = mapContractSnapshot(raw);
+      if (mapped.activeRentalEndsAtMs !== decision.plan.activeRentalEndsAtMs || mapped.reservationDefender !== config.walletAddress) return null;
+      return { raw, mapped, entry: current, settings: config };
+    });
     const timer = setTimeout(async () => {
+      verification.cancel();
       try {
         await requireAephiaAccess(true);
         if (!await recordLcfsAttempt(key, 'started')) return;
         emitLcfsStatus(entry.id, 'sending', 'Preparing LCFS bid and monitoring live reservation state');
         const [{ loadWatchlist }, { loadBonusSettings, readPendingBonusBid, isPendingBonusBid },
-          { verifyBonusReservation }, { withRpcDeadline, withUrgentRpcPriority }, { createSolanaRpc }] = await Promise.all([
-          domainModule('watchlist-store'), domainModule('bonus-store'), domainModule('bonus-bid-evidence'),
+          { withRpcDeadline, withUrgentRpcPriority }, { createSolanaRpc }] = await Promise.all([
+          domainModule('watchlist-store'), domainModule('bonus-store'),
           domainModule('rpc-fetch-limiter'), import('@solana/kit'),
         ]);
         const [latestWatchlist, latestSettings] = await Promise.all([
@@ -478,13 +507,11 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
         const latestEntry = latestWatchlist.entries.find((candidate) => candidate.id === entry.id);
         if (!latestEntry) throw new Error('Watchlist entry no longer exists');
         if (latestEntry.contractAddress !== entry.contractAddress) throw new Error('Rental contract changed after this LCFS attempt was scheduled');
-        const directory = app.getPath('userData');
-        const historyFile = historyDatabasePath();
         const profile = latestSettings.playerProfile;
         const bonusRuleFor = async () => (await loadBonusSettings(directory, profile)).rules
           .find(rule => rule.contractAddress === latestEntry.contractAddress && rule.maximumBidAtlas > 0);
         const bonusRule = await bonusRuleFor();
-        const legacyLcfsPrepareAtMs = lcfsSchedule(decision.plan.activeRentalEndsAtMs, latestSettings.lcfsLeadTimeSeconds).prepareAtMs;
+        const schedule = lcfsSchedule(decision.plan.activeRentalEndsAtMs, latestSettings.lcfsLeadTimeSeconds);
         const hasPendingBonusBid = async () => {
           const pending = await readPendingBonusBid(directory, latestSettings.walletAddress, latestEntry.contractAddress);
           return pending ? withRpcDeadline(AbortSignal.timeout(1_200),
@@ -496,8 +523,9 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
             hasPendingBonusBid,
             ...(bonusRule && {
               bonusMaximumBidAtlas: bonusRule.maximumBidAtlas,
-              verifyShortBonusReservation: (raw, mapped) => withRpcDeadline(AbortSignal.timeout(3_000),
-                () => verifyBonusReservation(raw, mapped, latestEntry, latestSettings, directory, historyFile, legacyLcfsPrepareAtMs)),
+              verifyShortBonusReservation: (raw, mapped) => verification.check(
+                async () => ({ raw, mapped, entry: latestEntry, settings: latestSettings }),
+                schedule.finalCheckAtMs - Date.now()),
               canReplaceBonusReservation: async () => {
                 const [currentWatchlist, currentRule, currentSettings] = await Promise.all([
                   loadWatchlist(watchlistPath()), bonusRuleFor(), loadRuntimeSettings(),
@@ -558,12 +586,12 @@ async function scheduleLcfsAttempts(watchlist, settings, results, refreshedEntry
         lcfsTimers.delete(key);
       }
     }, delay);
-    lcfsTimers.set(key, timer);
+    lcfsTimers.set(key, () => { clearTimeout(timer); verification.cancel(); });
     emitLcfsStatus(entry.id, 'scheduled', `LCFS preparation scheduled for ${new Date(decision.prepareAtMs).toLocaleTimeString()}; send target ${new Date(decision.sendAtMs).toLocaleTimeString()}`);
   }
-  for (const [key, timer] of lcfsTimers) {
+  for (const [key, cancel] of lcfsTimers) {
     if (refreshedEntryIds && ![...refreshedEntryIds].some((entryId) => key.startsWith(`${entryId}:`))) continue;
-    if (!eligibleKeys.has(key)) { clearTimeout(timer); lcfsTimers.delete(key); }
+    if (!eligibleKeys.has(key)) { cancel(); lcfsTimers.delete(key); }
   }
 }
 

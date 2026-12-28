@@ -95,7 +95,7 @@ test('LCFS proves which bid holds the queue, including Bonus bids saved before s
   borrowerIndex = activity.slice(0,1000);
   assert.equal((await verify()).verified,false,'missing receipt after a full page');
   borrowerIndex = [];
-  assert.deepEqual(await verify(),{verified:false,reason:'Borrower history does not cover the recorded Bonus bid'});
+  assert.deepEqual(await verify(),{verified:false,retryable:true,reason:'Borrower history does not cover the recorded Bonus bid'});
   signatures = [currentSignature,...signatures];
   for (const offset of [0,1000]) {
     borrowerIndex = [...activity,legacySignature];
@@ -108,7 +108,7 @@ test('LCFS proves which bid holds the queue, including Bonus bids saved before s
   assert.equal((await verify()).verified,true,'a shared settlement is not a newer bid');
   isPayment = false;
   unavailable = currentSignature;
-  assert.deepEqual(await verify(),{verified:false,reason:'Cannot verify a newer reservation transaction'});
+  assert.deepEqual(await verify(),{verified:false,retryable:true,reason:'Cannot verify a newer reservation transaction'});
   unavailable = '';
   await savePendingBonusBid(directory, borrower, contract, { signature: currentSignature, lastValidBlockHeight: '42' });
   assert.equal((await verify(490_000)).verified, true, 'the persisted Bonus pending signature identifies the older format too');

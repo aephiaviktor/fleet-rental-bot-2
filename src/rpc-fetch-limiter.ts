@@ -24,6 +24,14 @@ export async function withUrgentRpcPriority<T>(databasePath: string, operation: 
   return rpcPriority.run('urgent', operation);
 }
 
+function isDatabaseBusy(error: unknown): boolean {
+  // Extended SQLite result codes retain the primary code in the low byte.
+  const sqlite = error as { code?: string; errcode?: number } | null;
+  if (sqlite?.code !== 'ERR_SQLITE_ERROR' || typeof sqlite.errcode !== 'number') return false;
+  const primary = sqlite.errcode & 0xff;
+  return primary === 5 || primary === 6; // SQLITE_BUSY / SQLITE_LOCKED
+}
+
 function rpcMethod(init?: RequestInit): string | null {
   if (typeof init?.body !== 'string') return null;
   try {
@@ -82,9 +90,24 @@ export function createLimitedRpcFetch(
     let response: Response | null = null;
 
     const claimSlot = async () => {
+      const urgent = rpcPriority.getStore() === 'urgent';
+      let lockWaitRemaining = urgent ? 500 : 8000;
+      let backoff = 10;
       for (;;) {
         signal?.throwIfAborted();
-        const claim = tryClaimRpcSlot(databasePath, now(), rpcPriority.getStore() === 'urgent');
+        let claim;
+        try {
+          claim = tryClaimRpcSlot(databasePath, now(), urgent);
+        } catch (error) {
+          if (!isDatabaseBusy(error)) throw error;
+          if (!lockWaitRemaining) throw new Error('Local RPC limiter database is busy. Retry the fleet refresh.', { cause: error });
+          // Only repeat local admission. No network request has started yet.
+          const delay = Math.min(backoff, lockWaitRemaining);
+          await sleep(delay);
+          lockWaitRemaining -= delay;
+          backoff = Math.min(urgent ? 40 : 200, backoff * 2);
+          continue;
+        }
         if (claim.claimed) break;
         await sleep(Math.max(1, claim.waitMs));
       }

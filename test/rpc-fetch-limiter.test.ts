@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import { RpcRoutes } from '../src/rpc-routes.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -173,4 +174,55 @@ test('RPC routing accepts empty results and respects explicit refusals and cance
   await send(Response.json({ error: { code: -32002 } }));
   await assert.rejects(send(Response.json({}), AbortSignal.abort()));
   assert.equal(calls, 6);
+});
+
+test('a concurrent SQLite writer delays the fleet read locally without fallback or extra RPC usage', async () => {
+  const db = await temporaryDatabase();
+  const routes = new RpcRoutes('https://main.invalid', 'https://one.invalid', 'https://two.invalid');
+  const writer = new DatabaseSync(db.path);
+  const calls: string[] = [];
+  const waits: number[] = [];
+  let now = Date.parse('2026-12-29T08:00:00Z');
+  try {
+    deferNormalRpcUntil(db.path, now + 100);
+    writer.exec('BEGIN IMMEDIATE');
+    const read = createLimitedRpcFetch(db.path, 'MUD', async input => {
+      calls.push(String(input));
+      return Response.json({ id: 1, result: { value: {} } });
+    }, { routes, now: () => now, sleep: async ms => {
+      assert.equal(calls.length, 0);
+      waits.push(ms);
+      now += ms;
+      if (waits.length === 2) writer.exec('COMMIT');
+    } });
+    await read(routes.urls[0], { body: JSON.stringify({ jsonrpc:'2.0', method:'getAccountInfo', id:1 }) });
+    assert.deepEqual(waits, [10, 20, 70]);
+    assert.deepEqual(calls, [routes.urls[0]]);
+    const usage = readRpcUsageDay(db.path, '2026-12-29');
+    assert.equal(usage.totalRequests, 1);
+    assert.equal(usage.totalRetries, 0);
+  } finally { writer.close(); await db.cleanup(); }
+});
+
+test('persistent database contention respects cancellation and never bypasses the limiter', async () => {
+  const db = await temporaryDatabase();
+  const writer = new DatabaseSync(db.path);
+  let calls = 0;
+  let waited = 0;
+  const controller = new AbortController();
+  try {
+    deferNormalRpcUntil(db.path, 0);
+    writer.exec('BEGIN IMMEDIATE');
+    const send = createLimitedRpcFetch(db.path, 'MUD', async () => {
+      calls++;
+      return Response.json({ result: 'unexpected' });
+    }, { sleep: async ms => { waited += ms; controller.abort(); } });
+    const body = JSON.stringify({ jsonrpc:'2.0', method:'sendTransaction', id:1 });
+    await assert.rejects(withRpcDeadline(controller.signal, () => send('https://rpc.invalid', { body })), {name:'AbortError'});
+    assert.equal(waited, 10);
+    waited = 0;
+    await assert.rejects(send('https://rpc.invalid', { body }), /Local RPC limiter database is busy/);
+    assert.equal(waited, 8000);
+    assert.equal(calls, 0);
+  } finally { writer.close(); await db.cleanup(); }
 });

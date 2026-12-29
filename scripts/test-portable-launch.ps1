@@ -5,6 +5,8 @@ $exe = (Resolve-Path -LiteralPath "release/Fleet-Rental-Bot-2-$Version-portable.
 $tempRoot = (node -p "require('node:os').tmpdir()").Trim()
 $root = Join-Path $tempRoot ('fleet-rental-bot-2-update-test-' + [guid]::NewGuid().ToString('N'))
 $launches = @()
+$checkRecovery = $env:GITHUB_ACTIONS -eq 'true'
+$instanceRoot = Join-Path $env:APPDATA 'fleet-rental-bot-2/instances'
 
 try {
   # Both instances use the same TEMP and build, like separate faction installations on one PC.
@@ -43,6 +45,7 @@ try {
     $filter = "ParentProcessId = $($launch.Process.Id) AND Name = 'Fleet Rental Bot 2.exe'"
     $app = Get-CimInstance Win32_Process -Filter $filter
     if (!$app.ExecutablePath -or @($app).Count -ne 1) { throw "Could not locate the running $($launch.Instance) executable." }
+    $launch.MainId = $app.ProcessId
     Split-Path -Parent $app.ExecutablePath
   }
   if (@($directories | Sort-Object -Unique).Count -ne $launches.Count) { throw 'Portable instances share an extraction directory.' }
@@ -51,6 +54,39 @@ try {
     if ($relative.StartsWith('..') -or [IO.Path]::IsPathRooted($relative)) { throw 'Portable files were extracted outside the temporary directory.' }
   }
   Write-Host "Verified simultaneous MUD and ONI startup with separate extraction directories for v$Version."
+  if ($checkRecovery) {
+    $mud = $launches[0]
+    $oni = $launches[1]
+    $oniExe = $oni.Process.Path
+    $log = Join-Path $instanceRoot 'ONI/crash-recovery.log'
+    function Wait-Watcher([int]$MainId) {
+      $until = [DateTime]::UtcNow.AddSeconds(30)
+      while ([DateTime]::UtcNow -lt $until) {
+        if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -SimpleMatch "pid=$MainId watching" -Quiet)) { return }
+        Start-Sleep -Milliseconds 500
+      }
+      throw "Missing ONI watcher for $MainId"
+    }
+    Wait-Watcher $oni.MainId
+    Stop-Process -Id $oni.MainId -Force
+    $deadline = [DateTime]::UtcNow.AddMinutes(2)
+    do {
+      Start-Sleep -Seconds 1
+      $newWrapper = Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($oniExe)) -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $oniExe -and $_.Id -ne $oni.Process.Id } | Select-Object -First 1
+      if ($newWrapper) {
+        $restarted = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($newWrapper.Id) AND Name = 'Fleet Rental Bot 2.exe'"
+        if ($restarted) { break }
+      }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$restarted -or $restarted.CommandLine -notmatch '--instance ONI --recoveries=\d+' -or $restarted.CommandLine -match '--update-') {
+      Get-Content -LiteralPath $log | Out-Host
+      throw 'ONI did not recover independently.'
+    }
+    Wait-Watcher $restarted.ProcessId
+    if ($mud.Process.HasExited -or !(Get-Process -Id $mud.MainId -ErrorAction SilentlyContinue)) { throw 'MUD was interrupted.' }
+    Write-Host 'Verified automatic ONI portable recovery with MUD uninterrupted.'
+  }
 } catch {
   foreach ($launch in $launches) {
     Get-CimInstance Win32_Process -Filter "ProcessId = $($launch.Process.Id) OR ParentProcessId = $($launch.Process.Id)" |
@@ -58,6 +94,13 @@ try {
   }
   throw
 } finally {
+  if ($checkRecovery) {
+    foreach ($launch in $launches) {
+      $marker = Join-Path $instanceRoot "$($launch.Instance)/crash-recovery.run"
+      Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    }
+    if ($newWrapper -and !$newWrapper.HasExited) { taskkill.exe /PID $newWrapper.Id /T /F | Out-Host }
+  }
   foreach ($launch in $launches) {
     if (!$launch.Process.HasExited) {
       taskkill.exe /PID $launch.Process.Id /T /F | Out-Host

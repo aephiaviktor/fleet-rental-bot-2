@@ -13,7 +13,16 @@ const { waitForHelper, buildHelperLauncher } = require('./update-handshake.cjs')
 
 const INSTANCE = configureInstance(app, process.argv);
 const hasSingleInstanceLock = app.requestSingleInstanceLock({ instance: INSTANCE.instance });
+const { installRecovery } = require('./crash-recovery.cjs');
 let mainWindow = null;
+let recovery;
+function armRecovery() {
+  recovery = installRecovery(app, INSTANCE);
+  if (mainWindow) recovery?.monitor(mainWindow);
+}
+// During an update the installer owns rollback until readiness is confirmed.
+if (hasSingleInstanceLock && !process.argv.includes('--update-ready-file')) armRecovery();
+
 const lcfsTimers = new Map();
 let lcfsStateWrite = Promise.resolve();
 let bonusTimer = null;
@@ -80,6 +89,7 @@ async function confirmUpdateReadiness() {
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)
       || path.basename(readyPath) !== 'ready.json' || !parentName.startsWith('fleet-rental-bot-2-update-')) return;
   await fs.writeFile(readyPath, JSON.stringify({ token, version: app.getVersion(), instance: INSTANCE.instance }), { mode: 0o600 });
+  if (mainWindow) armRecovery();
 }
 
 function requireTrustedUpdaterRenderer(event) {
@@ -154,6 +164,7 @@ async function downloadUpdateAndRestart() {
       windowsHide: true,
     });
     await waitForHelper(helper, tempDir, token, logPath);
+    recovery?.stop();
     helper.unref();
     emitUpdateProgress('restarting', `Fleet Rental Bot 2 v${latest.version} verified. Restarting…`);
     setTimeout(() => app.quit(), 250);
@@ -737,6 +748,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  recovery?.monitor(mainWindow);
   mainWindow.removeMenu();
   void mainWindow.loadFile(path.join(__dirname, '..', 'ui', 'index.html'));
   mainWindow.webContents.once('did-finish-load', () => { void confirmUpdateReadiness(); });

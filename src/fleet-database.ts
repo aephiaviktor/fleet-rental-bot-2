@@ -13,11 +13,20 @@ export interface CachedFleetRow {
   fetchedAtMs: number;
 }
 
-function openDatabase(databasePath: string): DatabaseSync {
+function openDatabase(databasePath: string, busyTimeoutMs = 5000): DatabaseSync {
   mkdirSync(dirname(databasePath), { recursive: true });
   const database = new DatabaseSync(databasePath);
-  database.exec('PRAGMA busy_timeout = 5000');
-  if (!initializedDatabases.has(databasePath)) {
+  try {
+    database.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    if (!initializedDatabases.has(databasePath)) initializeDatabase(database, databasePath);
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+function initializeDatabase(database: DatabaseSync, databasePath: string): void {
     database.exec('PRAGMA journal_mode = WAL');
     database.exec(`
     CREATE TABLE IF NOT EXISTS fleet_snapshot_cache (
@@ -58,8 +67,6 @@ function openDatabase(databasePath: string): DatabaseSync {
       database.exec('ALTER TABLE rpc_limiter_state ADD COLUMN priority_until_ms INTEGER NOT NULL DEFAULT 0');
     }
     initializedDatabases.add(databasePath);
-  }
-  return database;
 }
 
 export function saveCachedRow(databasePath: string, instance: string, row: FleetTableRow, fetchedAtMs = Date.now()): void {
@@ -130,7 +137,8 @@ export interface RpcSlotClaim {
 }
 
 export function tryClaimRpcSlot(databasePath: string, nowMs = Date.now(), urgent = false): RpcSlotClaim {
-  const database = openDatabase(databasePath);
+  // The fetch limiter waits asynchronously for a busy writer. Never stall Electron here.
+  const database = openDatabase(databasePath, 0);
   try {
     database.exec('BEGIN IMMEDIATE');
     const config = database.prepare('SELECT requests_per_second FROM rpc_limiter_config WHERE singleton = 1').get() as { requests_per_second: number };

@@ -293,8 +293,9 @@ function selectMainPanel(buttonId) {
     $(panel).hidden = !selected;
   }
   const repeatColumns = repeat && (buttonId === 'open-history' ? 'history-columns'
+    : buttonId === 'open-bonus' ? 'bonus-columns'
     : buttonId === 'open-reservations' ? 'reservation-columns' : null);
-  for (const section of ['reservation-columns', 'history-columns']) {
+  for (const section of ['reservation-columns', 'history-columns', 'bonus-columns']) {
     $(section).hidden = section === repeatColumns ? !$(section).hidden : true;
   }
 }
@@ -539,7 +540,8 @@ function activeBonusListings(market, configuration, report, includeHidden = fals
 
 function renderBonusStrategy(force = false) {
   const panel = $('bonus-panel');
-  if (panel.hidden || (!force && panel.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT')) return;
+  const search = $('bonus-search');
+  if (panel.hidden || (!force && document.activeElement !== search && panel.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT')) return;
   const profile = S.settings?.playerProfile || '';
   const configured = bonusStrategy?.profile === profile;
   const configuration = configured ? bonusStrategy.configuration : null;
@@ -568,7 +570,9 @@ function renderBonusStrategy(force = false) {
   const watched = new Map((S.document?.entries ?? []).map(entry => [entry.contractAddress, entry]));
   const demandRun = bonusDemandRequest?.profile === profile && bonusDemandRequest.rpcUrl === S.settings?.rpcUrl
     && bonusDemandRequest.walletAddress === S.settings?.hotWalletAddress ? bonusDemandRequest : null;
-  const rows = activeBonusListings(market, configuration, report).map(({ listing, check, outcome, position, quote, rate, ends }) => {
+  const listings = activeBonusListings(market, configuration, report);
+  const query = search.value.trim().toLowerCase();
+  const rows = listings.map(({ listing, check, outcome, position, quote, rate, ends }) => {
     const { contractAddress } = listing;
     const entry = watched.get(contractAddress);
     const result = entry && S.live.get(entry.id);
@@ -600,10 +604,10 @@ function renderBonusStrategy(force = false) {
       sample: periods.length ? `${count} ATLAS outbid${count === 1 ? '' : 's'} · Outbids in ${periods.filter(p => p.count).length} of ${periods.length} completed periods.${proof.historyPartial ? ' Older history incomplete.' : ''}` : '',
       wallets: proof?.status === 'verified' ? proof.wallets : null,
     };
-  });
+  }).filter(row => row.name.toLowerCase().includes(query));
   const completed = rows.filter(row => row.proof).length;
   if (!scanning && market?.fetchedAtMs != null) {
-    marketNote.textContent = [market.error, `${rows.length} ${market.faction} fleets shown`,
+    marketNote.textContent = [market.error, `${query ? rows.length + " of " + listings.length : rows.length} ${market.faction} fleets shown`,
       `Market scanned ${RulesDisplay.utc(market.fetchedAtMs)}`].filter(Boolean).join(' · ');
   } else if (market?.error) marketNote.textContent = market.error;
   $('bonus-demand-status').textContent = bonusDemandError || (demandRun
@@ -667,14 +671,49 @@ function renderBonusStrategy(force = false) {
     };
     tr.append(fleet, el('td', n(rate)), el('td', n(duration == null ? null : duration / 86400, 4)), opening,
       el('td', n(nextBid)), required, ending, capCell, fcfsCell, status, demandCell, outbidCell(avgOutbid), outbidCell(maxOutbid));
+    bonusHeaders.forEach((header, index) => { tr.children[index].hidden = header.hidden; });
     body.append(tr);
   }
   if (!scanning && !rows.length && !note.textContent && market?.fetchedAtMs) {
-    note.textContent = 'No active rentals in this faction meet Min rate/d or have FCFS checked.';
+    note.textContent = query && listings.length ? 'No fleet names match your search.'
+      : 'No active rentals in this faction meet Min rate/d or have FCFS checked.';
   }
 }
 
 const bonusHead = $('bonus-head');
+const bonusHeaders = Array.from(bonusHead.children);
+function setupBonusColumns() {
+  const key = 'bonus-strategy-hidden-columns';
+  let hidden = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved)) hidden = saved;
+  } catch { /* Use all columns if preferences cannot be read. */ }
+  const options = $('bonus-column-options');
+  const ids = bonusHeaders.map(header => header.querySelector('button').dataset.bonusSort);
+  if (ids.every(id => hidden.includes(id))) hidden = [];
+  const checks = bonusHeaders.map((header, index) => {
+    const label = el('label');
+    const check = input('checkbox');
+    header.hidden = hidden.includes(ids[index]);
+    check.checked = !header.hidden;
+    check.onchange = () => {
+      header.hidden = !check.checked;
+      const excluded = ids.filter((_, i) => bonusHeaders[i].hidden);
+      try { localStorage.setItem(key, JSON.stringify(excluded)); } catch { /* Keep this session's selection. */ }
+      protectLastColumn();
+      renderBonusStrategy(true);
+    };
+    label.append(check, document.createTextNode(header.textContent.trim()));
+    options.append(label);
+    return check;
+  });
+  function protectLastColumn() {
+    const onlyOne = checks.filter(check => check.checked).length === 1;
+    for (const check of checks) check.disabled = onlyOne && check.checked;
+  }
+  protectLastColumn();
+}
 bonusHead.onclick = event => {
   const button = event.target.closest('[data-bonus-sort]');
   if (!button) return;
@@ -897,9 +936,16 @@ function saveBonusRule(rule) {
   return saveBonusConfiguration({ ...configuration, rules });
 }
 
-$('open-bonus').onclick = () => {
+setupBonusColumns();
+$('bonus-search').oninput = () => renderBonusStrategy();
+let bonusOpenedOnFirstClick = false;
+$('open-bonus').onclick = event => {
+  const opening = activeNav !== 'open-bonus';
+  // If already open, the first click has already toggled the picker.
+  if (event.detail === 2 && !bonusOpenedOnFirstClick) return;
+  bonusOpenedOnFirstClick = opening;
   selectMainPanel('open-bonus');
-  void showBonusStrategy();
+  if (opening) void showBonusStrategy();
 };
 $('bonus-scan').onclick = () => void scanBonusMarket(true);
 $('bonus-min-rate').onchange = event => {

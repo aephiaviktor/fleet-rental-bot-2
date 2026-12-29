@@ -291,12 +291,12 @@ test('Aephia access is a non-dismissible fail-closed application gate', async ()
   assert.match(main, /clearLcfsTimers/);
 });
 
-test('repeat clicks toggle each column picker and strategy and earnings close both pickers', async () => {
+test('repeat clicks toggle each column picker and switching panels closes other pickers', async () => {
   const [html, renderer] = await Promise.all([readFile('ui/index.html', 'utf8'), readFile('ui/app.js', 'utf8')]);
   assert.match(html, /id="reservation-columns" class="nav-columns"[^>]*hidden/);
   assert.match(html, /id="history-columns" class="nav-columns" hidden/);
   assert.match(html, /id="earnings-panel"[^>]* hidden/);
-  const ids = ['open-reservations', 'open-history', 'open-earnings', 'open-bonus', 'open-snipper', 'snipper-panel', 'reservations-panel', 'history-panel', 'earnings-panel', 'bonus-panel', 'reservation-columns', 'history-columns'];
+  const ids = ['open-reservations', 'open-history', 'open-earnings', 'open-bonus', 'open-snipper', 'snipper-panel', 'reservations-panel', 'history-panel', 'earnings-panel', 'bonus-panel', 'reservation-columns', 'history-columns', 'bonus-columns'];
   const elements = new Map(ids.map(id => [id, { hidden: true, classList: { toggle() {} } }]));
   const source = renderer.slice(renderer.indexOf('const mainPanels ='), renderer.indexOf('async function showRentalHistory'));
   const select = runInNewContext(`${source}\nselectMainPanel;`, { $: (id: string) => elements.get(id) });
@@ -313,12 +313,15 @@ test('repeat clicks toggle each column picker and strategy and earnings close bo
   select('open-bonus');
   assert.equal(elements.get('bonus-panel')!.hidden, false);
   assert.equal(elements.get('history-columns')!.hidden, true);
+  select('open-bonus');
+  assert.equal(elements.get('bonus-columns')!.hidden, false);
   select('open-snipper');
+  assert.equal(elements.get('bonus-columns')!.hidden, true);
   assert.equal(elements.get('snipper-panel')!.hidden, false);
   assert.equal(elements.get('bonus-panel')!.hidden, true);
   select('open-earnings');
   assert.equal(elements.get('earnings-panel')!.hidden, false);
-  for (const id of ['reservation-columns', 'history-columns', 'history-panel', 'reservations-panel', 'bonus-panel']) {
+  for (const id of ['reservation-columns', 'history-columns', 'bonus-columns', 'history-panel', 'reservations-panel', 'bonus-panel']) {
     assert.equal(elements.get(id)!.hidden, true);
   }
 });
@@ -415,6 +418,8 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   ]);
   class Element {
     children: Element[] = [];
+    value = '';
+    hidden = false;
     classList = { toggle() {} };
     attributes = new Map<string, string>();
     constructor(public textContent = '') {}
@@ -424,7 +429,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     removeAttribute(name: string) { this.attributes.delete(name); }
   }
-  const ids = ['bonus-panel', 'bonus-min-rate', 'bonus-body', 'bonus-status', 'bonus-market-status', 'bonus-scan',
+  const ids = ['bonus-panel', 'bonus-search', 'bonus-min-rate', 'bonus-body', 'bonus-status', 'bonus-market-status', 'bonus-scan',
     'bonus-demand-status'];
   const elements = new Map<string, object>(ids.map(id => [id, new Element()]));
   const headers = new Map(Array.from(html.matchAll(/<th scope="col"( aria-sort="ascending")?><button type="button" data-bonus-sort="(\w+)">([^<]+)<\/button>/g),
@@ -435,6 +440,7 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
     }));
   type HeaderButton = { dataset: { bonusSort: string }; parentElement: Element };
   const head = {
+    children: Array.from(headers.values()),
     onclick: (_event: { target: { closest: () => HeaderButton } }) => {},
     querySelector: () => Array.from(headers.values()).find(header => header.attributes.has('aria-sort')),
   };
@@ -502,6 +508,20 @@ test('Bonus Strategy lists active rentals and sorts by verified wallet counts as
   assert.equal(headers.get('wallets')!.attributes.has('aria-sort'), false);
   assert.deepEqual(fleetOrder(), ['three', 'unchecked', 'zero', 'twelve', 'incomplete']);
   clickSort('nextBid');
+  assert.deepEqual(fleetOrder(), ['twelve', 'three', 'unchecked', 'zero', 'incomplete']);
+  const search = elements.get('bonus-search') as Element;
+  search.value = '  HRe  ';
+  headers.get('rate')!.hidden = true;
+  render();
+  assert.deepEqual(fleetOrder(), ['three']);
+  assert.equal(body.children[0].children[1].hidden, true);
+  assert.equal(body.children[0].children[2].hidden, false);
+  search.value = 'missing';
+  render();
+  assert.deepEqual(fleetOrder(), []);
+  assert.match((elements.get('bonus-status') as Element).textContent, /No fleet names/);
+  search.value = '';
+  render();
   assert.deepEqual(fleetOrder(), ['twelve', 'three', 'unchecked', 'zero', 'incomplete']);
   rows.find(row => row.contractAddress === 'three')!.rate = 2999;
   render();
@@ -642,4 +662,48 @@ test('saving only the Bonus threshold leaves the FCFS scheduler alone', async ()
   assert.equal(refreshes, 0);
   await save(null, 'p', { minimumRateAtlasPerDay: 2000, rules: [{ contractAddress: 'fleet', fcfs: true }] });
   assert.equal(refreshes, 1);
+});
+
+test('Bonus sidebar double-click toggles once and saved columns survive reopening without a market reload', async () => {
+  const renderer = await readFile('ui/app.js', 'utf8');
+  const source = [
+    renderer.slice(renderer.indexOf('const mainPanels ='), renderer.indexOf('async function showRentalHistory')),
+    renderer.slice(renderer.indexOf('function setupBonusColumns()'), renderer.indexOf('bonusHead.onclick =')),
+    renderer.slice(renderer.indexOf('setupBonusColumns();'), renderer.indexOf("$('bonus-scan').onclick")),
+  ].join('\n');
+  const prefs = new Map<string,string>();
+  function open() {
+    const nav = { onclick: (_: {detail: number}) => {}, classList: { toggle() {} } };
+    const picker = { hidden: true };
+    const checks: {checked: boolean; disabled: boolean; onchange: () => void}[] = [];
+    const bonusHeaders = ['name', 'rate'].map(bonusSort => ({
+      hidden: false, textContent: bonusSort, querySelector: () => ({ dataset: { bonusSort } }),
+    }));
+    let loads = 0;
+    runInNewContext(source, {
+      bonusHeaders, showBonusStrategy: () => loads++, renderBonusStrategy() {},
+      $: (id: string) => id === 'open-bonus' ? nav : id === 'bonus-columns' ? picker
+        : { classList: { toggle() {} }, append() {} },
+      localStorage: { getItem: prefs.get.bind(prefs), setItem: prefs.set.bind(prefs) },
+      document: { createTextNode: String }, el: () => ({ append() {} }),
+      input: () => { const box = {checked: false, disabled: false, onchange() {}}; checks.push(box); return box; },
+    });
+    function doubleClick() { nav.onclick({detail: 1}); nav.onclick({detail: 2}); }
+    doubleClick();
+    assert.equal(picker.hidden, false);
+    doubleClick();
+    assert.equal(picker.hidden, true);
+    doubleClick();
+    assert.equal(picker.hidden, false);
+    assert.equal(loads, 1);
+    return { checks, bonusHeaders };
+  }
+  const first = open();
+  first.checks[1].checked = false;
+  first.checks[1].onchange();
+  assert.equal(first.checks[0].disabled, true);
+  const reopened = open();
+  assert.equal(reopened.bonusHeaders[1].hidden, true);
+  assert.equal(reopened.checks[1].checked, false);
+  assert.equal(reopened.checks[0].disabled, true);
 });

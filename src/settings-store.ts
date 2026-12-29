@@ -70,7 +70,7 @@ function validateSenderSettings(value: unknown, defaults: SenderSettings, sectio
     throw new Error(`Helius Sender tip for ${section} must be a non-negative number`);
   }
   const useHeliusSender = candidate.useHeliusSender ?? defaults.useHeliusSender;
-  if (typeof useHeliusSender !== 'boolean') throw new Error(`Use Helius Sender for ${section} must be a boolean`);
+  if (typeof useHeliusSender !== 'boolean') throw new Error(`Enable automatic LCFS bidding for ${section} must be a boolean`);
   const minimum = MIN_HELIUS_TIP_SOL;
   if (useHeliusSender && heliusSenderTipSol < minimum) {
     throw new Error(`Helius Sender tip for ${section} must be at least ${minimum} SOL when enabled`);
@@ -141,7 +141,7 @@ export function validateSettings(value: unknown): AppSettings {
     throw new Error('Sender Max tip must be at least 0.001 SOL');
   }
   if (fleetSender.useHeliusSender && Math.round(fleetSender.heliusSenderTipSol * 1e9) >= 1_000_000) {
-    throw new Error('Fleet Reservations standard tip must be below 0.001 SOL');
+    throw new Error('Fleet Reservations Sender SWQOS tip must be below 0.001 SOL');
   }
   // Older files also contain a Sender switch and tip. FCFS only retains the priority fee.
   const fee = candidate.bonusSender?.transactionPriorityFeeMicroLamports ?? DEFAULT_BONUS_SENDER.transactionPriorityFeeMicroLamports;

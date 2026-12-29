@@ -16,9 +16,9 @@ stored key with `GET https://api.aephia.com/token/validate`; only HTTP 204 unloc
 Missing, rejected, unreadable, or temporarily unverifiable access blocks functional IPC and
 pauses automated bidding. The key is revalidated every five minutes and checked before submission.
 
-Fleet Reservations uses the standard Sender tip when at least two seconds remain and Sender Max
+Fleet Reservations uses the **Sender SWQOS tip (SOL)** setting when at least two seconds remain and Sender Max
 for later bids, including warm-up closing bids at T−1. The default LCFS lead time is five seconds.
-Turning off Helius Sender under Fleet Reservations disables LCFS. Sniper Strategy always uses
+The **Enable automatic LCFS bidding** switch controls LCFS. Sniper Strategy always uses
 Sender Max with the shared Max tip and Fleet Reservations priority fee, even when LCFS is off.
 Bonus Strategy has its own priority fee in microLamports/CU.
 

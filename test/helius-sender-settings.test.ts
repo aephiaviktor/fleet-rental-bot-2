@@ -38,7 +38,7 @@ test('legacy settings preserve Fleet Reservations preferences and default Bonus 
   assert.deepEqual(validateSettings(fixed), fixed);
   assert.deepEqual(validateSettings(high), high);
   assert.throws(() => validateSettings({ ...high, senderMaxTipSol: 0.0009 }), /Sender Max tip/);
-  assert.throws(() => validateSettings({ ...high, heliusSenderTipSol: 0.001 }), /standard tip/);
+  assert.throws(() => validateSettings({ ...high, heliusSenderTipSol: 0.001 }), /Sender SWQOS tip/);
   const migrated = validateSettings(legacy);
   assert.equal(migrated.useHeliusSender, true);
   assert.equal(migrated.transactionPriorityFeeMicroLamports, 1_000);
@@ -69,6 +69,8 @@ test('Settings UI keeps only a priority fee for Bonus Strategy', async () => {
   const fleet = html.indexOf('<h3>Fleet Reservations</h3>');
   const bonus = html.indexOf('<h3>Bonus Strategy</h3>', fleet);
   assert.ok(fleet >= 0 && bonus > fleet);
+  assert.ok(html.slice(fleet, bonus).includes("Enable automatic LCFS bidding"));
+  assert.ok(html.slice(fleet, bonus).includes("Sender SWQOS tip (SOL)"));
   for (const name of ['use-helius-sender', 'transaction-priority-fee', 'helius-sender-tip']) {
     assert.match(html.slice(fleet, bonus), new RegExp(`id="settings-${name}"`));
   }

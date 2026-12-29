@@ -65,6 +65,9 @@ try {
         if ((Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -SimpleMatch "pid=$MainId watching" -Quiet)) { return }
         Start-Sleep -Milliseconds 500
       }
+      Write-Host "Checking $log"
+      Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Out-Host
+      Get-ChildItem -LiteralPath (Split-Path $log) -Filter 'crash-*' -ErrorAction SilentlyContinue | Select-Object Name, Length | Out-Host
       throw "Missing ONI watcher for $MainId"
     }
     Wait-Watcher $oni.MainId

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { buildHelperLauncher } = require('./update-handshake.cjs');
 const { spawn } = require('node:child_process');
 
 function crashLocation(error) {
@@ -42,6 +43,10 @@ function installRecovery(app, instance, runtime = process, launch = spawn) {
     fs.mkdirSync(instance.userData, { recursive: true });
     fs.writeFileSync(marker, token);
     const script = fs.readFileSync(path.join(__dirname, 'crash-watch.ps1'), 'utf8');
+    const scriptPath = path.join(instance.userData, 'crash-watch.ps1');
+    const launcherPath = path.join(instance.userData, 'crash-watch.vbs');
+    fs.writeFileSync(scriptPath, script);
+    fs.writeFileSync(launcherPath, '\uFEFF' + buildHelperLauncher(scriptPath), 'utf16le');
     const history = runtime.argv.find(arg => /^--recoveries=\d{13}(,\d{13}){0,2}$/.test(arg));
     const env = {
       ...runtime.env, FR_MAIN: String(runtime.pid), FR_WRAPPER: String(runtime.ppid),
@@ -49,14 +54,15 @@ function installRecovery(app, instance, runtime = process, launch = spawn) {
       FR_LOG: log, FR_HISTORY: history?.split('=')[1] || '',
     };
     for (const key of Object.keys(env)) if (/^PORTABLE_/i.test(key)) delete env[key];
-    const watcher = launch(path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    const watcher = launch(path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe'),
+      ['//B', '//Nologo', launcherPath],
       { cwd: instance.userData, detached: true, windowsHide: true, stdio: 'ignore', env });
-    watcher.once('error', () => record('watcher-launch-failed'));
-    watcher.once('exit', () => { if (!stopping) record('watcher-exited-early'); });
+    watcher.once('error', err => record('watcher-launch-failed ' + err.code));
+    watcher.once('exit', code => { if (!stopping) record('watcher-exited-early ' + code); });
+    record('watcher-launched');
     watcher.unref();
-  } catch {
-    record('watcher-setup-failed');
+  } catch (error) {
+    record('watcher-setup-failed ' + crashLocation(error));
     return;
   }
   app.once('before-quit', stop);

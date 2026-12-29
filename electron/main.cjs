@@ -1303,12 +1303,9 @@ ipcMain.handle('earnings:load', async (_event, refresh = false) => {
   };
 });
 
-ipcMain.handle('funding:refresh', async () => {
-  await requireAephiaAccess();
-  const [{ loadWatchlist }, { loadCachedRows }, { loadAtlasBalance, estimateFunding }, { collectReservationPreflights },
-    { findChangedReservations }, { withRpcDeadline }] = await Promise.all([
-    domainModule('watchlist-store'), domainModule('fleet-database'), domainModule('funding'), domainModule('reservation-preflight'),
-    domainModule('protocol-snapshot'), domainModule('rpc-fetch-limiter'),
+async function preflightContext() {
+  const [{ loadWatchlist }, { loadCachedRows }] = await Promise.all([
+    domainModule('watchlist-store'), domainModule('fleet-database'),
   ]);
   const [watchlist, settings] = await Promise.all([loadWatchlist(watchlistPath()), loadRuntimeSettings()]);
   const cached = new Map(loadCachedRows(sharedDatabasePath(), INSTANCE.instance).map(item => [item.row.entry.id, item]));
@@ -1317,11 +1314,37 @@ ipcMain.handle('funding:refresh', async () => {
     if (!item || item.row.entry.contractAddress !== entry.contractAddress) return [];
     return [{ row: { ...item.row, entry }, fetchedAtMs: item.fetchedAtMs }];
   });
+  return { rows, settings };
+}
+
+function schedulePreflightRetry(id, delayMs) {
+  // Read current local settings again without repeating the full funding RPC sweep.
+  // Busy or closing fleets can still retry on the regular funding refresh.
+  setTimeout(() => {
+    void (async () => {
+      await requireAephiaAccess();
+      const { rows, settings } = await preflightContext();
+      if (!settings.hotWalletSecret) return;
+      const { collectReservationPreflights } = await domainModule('reservation-preflight');
+      collectReservationPreflights(rows.map(item => item.row), settings, Date.now(), new Set(),
+        { schedule: schedulePreflightRetry, onlyId: id });
+    })().catch(() => { /* The regular refresh will retry after access or cache errors. */ });
+  }, delayMs).unref();
+}
+
+ipcMain.handle('funding:refresh', async () => {
+  await requireAephiaAccess();
+  const [{ loadAtlasBalance, estimateFunding }, { collectReservationPreflights },
+    { findChangedReservations }, { withRpcDeadline }] = await Promise.all([
+    domainModule('funding'), domainModule('reservation-preflight'),
+    domainModule('protocol-snapshot'), domainModule('rpc-fetch-limiter'),
+  ]);
+  const { rows, settings } = await preflightContext();
   const [available, changed] = await Promise.all([
     loadAtlasBalance(settings.walletAddress, settings.rpcUrl),
     withRpcDeadline(AbortSignal.timeout(10_000), () => findChangedReservations(rows.map(item => item.row), settings.rpcUrl)).catch(() => new Set()),
   ]);
-  const preflights = settings.hotWalletSecret ? collectReservationPreflights(rows.map(item => item.row), settings, Date.now(), changed) : new Map();
+  const preflights = settings.hotWalletSecret ? collectReservationPreflights(rows.map(item => item.row), settings, Date.now(), changed, { schedule: schedulePreflightRetry }) : new Map();
   return rows.map(({ row, fetchedAtMs }) => {
     const { entry, snapshot } = row;
     const preflight = preflights.get(entry.id) ?? null;

@@ -15,7 +15,9 @@ const {
 } = createRequire(import.meta.url)('@sly-rentals/core/codama') as typeof import('@sly-rentals/core/codama');
 
 const HOUR_MS = 60 * 60_000;
-export function nextPreflightAt(now: number, end: number | null, passed: boolean) {
+export function nextPreflightAt(now: number, end: number | null, status: PreflightFinding['status']) {
+  if (status === 'unavailable') return now + 5 * 60_000;
+  const passed = status === 'passed';
   // Expire the long cache at the start of the final hour, even between scheduled checks.
   if (end != null && end - now > HOUR_MS) {
     return Math.min(end - HOUR_MS, now + (passed ? 6 : 1) * HOUR_MS);
@@ -23,7 +25,7 @@ export function nextPreflightAt(now: number, end: number | null, passed: boolean
   return now + (passed ? 10 * 60_000 : RETRY_INTERVAL_MS);
 }
 const RETRY_INTERVAL_MS = 2 * 60_000;
-const BACKGROUND_BUDGET_MS = 15_000;
+const BACKGROUND_BUDGET_MS = 30_000;
 const QUIET_MARGIN_MS = 45_000;
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 
@@ -126,6 +128,7 @@ let inFlight = false;
 /** Collect fresh results and start at most one normal-priority simulation in the background. */
 export function collectReservationPreflights(
   rows: FleetTableRow[], settings: AppSettings, nowMs = Date.now(), changedIds: ReadonlySet<string> = new Set(),
+  retry?: { schedule: (id: string, delayMs: number) => void; onlyId?: string },
 ): Map<string, CachedCheck> {
   const results = new Map<string, CachedCheck>();
   if (!settings.useHeliusSender || !settings.walletAddress || !settings.playerProfile) return results;
@@ -150,7 +153,10 @@ export function collectReservationPreflights(
   const currentKeys = new Set(candidates.map(candidate => candidate.key));
   for (const key of cached.keys()) if (!currentKeys.has(key)) cached.delete(key);
   if (inFlight || !quiet) return results;
-  const next = candidates.filter(({ row }) => !results.has(row.entry.id))
+  // Timer callbacks may only retry an existing unavailable result. Rebuilding the
+  // candidate key above invalidates retries after a settings or contract change.
+  const next = candidates.filter(({ key, row }) => !results.has(row.entry.id)
+    && (!retry?.onlyId || (row.entry.id === retry.onlyId && cached.get(key)?.status === 'unavailable')))
     .sort((a, b) => (cached.get(a.key)?.expiresAtMs ?? 0) - (cached.get(b.key)?.expiresAtMs ?? 0))[0];
   if (!next) return results;
   inFlight = true;
@@ -159,7 +165,12 @@ export function collectReservationPreflights(
     .catch((): PreflightFinding => ({ status: 'unavailable', detail: signal.aborted
       ? 'Early LCFS simulation timed out. It will retry automatically.'
       : 'Early LCFS simulation could not complete. The RPC or account data may be unavailable.' }))
-    .then(finding => cached.set(next.key, { ...finding, expiresAtMs: nextPreflightAt(Date.now(), next.row.snapshot.activeRentalEndsAtMs, finding.status === 'passed') }))
+    .then(finding => {
+      const now = Date.now();
+      const expiresAtMs = nextPreflightAt(now, next.row.snapshot.activeRentalEndsAtMs, finding.status);
+      cached.set(next.key, { ...finding, expiresAtMs });
+      if (finding.status === 'unavailable') retry?.schedule(next.row.entry.id, expiresAtMs - now);
+    })
     .finally(() => { inFlight = false; });
   return results;
 }

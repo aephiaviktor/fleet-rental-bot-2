@@ -118,9 +118,49 @@ test('background preflight yields when a different fleet has an imminent LCFS at
 test('distant preflight cache expires at six hours or the start of the final hour',async()=>{
   const {nextPreflightAt}=await import('../src/reservation-preflight.js');
   const hour=3600000, now=Date.now();
-  assert.equal(nextPreflightAt(now,now+24*hour,true),now+6*hour);
-  assert.equal(nextPreflightAt(now,now+24*hour,false),now+hour);
-  assert.equal(nextPreflightAt(now,now+hour+60000,true),now+60000);
-  assert.equal(nextPreflightAt(now,now+hour,true),now+600000);
-  assert.equal(nextPreflightAt(now,now+hour,false),now+120000);
+  assert.equal(nextPreflightAt(now,now+24*hour,'passed'),now+6*hour);
+  assert.equal(nextPreflightAt(now,now+24*hour,'simulation-failed'),now+hour);
+  assert.equal(nextPreflightAt(now,now+hour+60000,'passed'),now+60000);
+  assert.equal(nextPreflightAt(now,now+hour,'passed'),now+600000);
+  assert.equal(nextPreflightAt(now,now+hour,'simulation-failed'),now+120000);
+});
+
+test('unavailable simulations retry after five minutes, including inside the final hour', async () => {
+  const { nextPreflightAt } = await import('../src/reservation-preflight.js');
+  const now = Date.now();
+  for (const end of [now + 8 * 86400000, now + 30 * 60000, null]) {
+    assert.equal(nextPreflightAt(now, end, 'unavailable'), now + 300000);
+  }
+});
+
+test('early timeout schedules only the affected fleet and rechecks eligibility before retry', async t => {
+  const now = Date.now();
+  const row = buildFleetTableRow(entry, mapContractSnapshot(snapshotAt(Math.ceil(now / 1000) + 7200)), position);
+  const timers: [string, number][] = [];
+  const schedule = (id: string, delay: number) => { timers.push([id, delay]); };
+  const deadlines: number[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    deadlines.push(ms);
+    return AbortSignal.abort();
+  });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  collectReservationPreflights([row], settings, now, new Set(), { schedule });
+  await flush();
+  assert.equal(deadlines[0], 30000);
+  assert.deepEqual(timers, [[entry.id, 300000]]);
+  const retry = { schedule, onlyId: entry.id };
+  const result = collectReservationPreflights([row], settings, now + 299999, new Set(), retry).get(entry.id);
+  assert.equal(result?.status, 'unavailable');
+  const due = result!.expiresAtMs;
+  collectReservationPreflights([row], settings, due, new Set(), { schedule, onlyId: 'other' });
+  await flush();
+  assert.equal(timers.length, 1);
+  collectReservationPreflights([row], settings, due, new Set(), retry);
+  await flush();
+  assert.equal(timers.length, 2);
+  const edited = { ...row, entry: { ...entry, maximumReservationBidAtlas: 11 } };
+  collectReservationPreflights([edited], settings, due + 300000, new Set(), retry);
+  await flush();
+  assert.equal(timers.length, 2);
 });

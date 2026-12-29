@@ -1,3 +1,4 @@
+import { RpcRoutes } from '../src/rpc-routes.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -132,4 +133,44 @@ test('an expired background check cannot consume an RPC slot while queued', asyn
   } finally {
     await database.cleanup();
   }
+});
+
+test('direct fallback preserves signed bytes and only confirms Main after successful recovery', async () => {
+  const db = await temporaryDatabase();
+  const routes = new RpcRoutes('https://main.invalid', 'https://one.invalid', 'https://two.invalid');
+  const calls: string[] = [];
+  let now = Date.parse('2026-09-16T10:00:00Z');
+  const body = JSON.stringify({ jsonrpc: '2.0', method: 'sendTransaction', id: 1, params: ['signed'] });
+  try {
+    const send = createLimitedRpcFetch(db.path, 'MUD', async (input, init) => {
+      calls.push(String(input));
+      if (init?.body !== body) throw new Error('transaction changed');
+      if (calls.length === 1) return Response.json({ id: 1 });
+      if (calls.length === 2) throw new Error('unknown network failure');
+      return Response.json({ id: 1, result: 'signature' });
+    }, { routes, now: () => now, sleep: async ms => { now += ms; } });
+    await send(routes.urls[0], { body });
+    assert.deepEqual(calls, routes.urls);
+    assert.equal(routes.status().active, 'Fallback 2');
+    await send(routes.urls[0], { body });
+    assert.equal(calls[3], routes.urls[2]);
+    now += 31000;
+    assert.equal(routes.status().active, 'Fallback 2');
+    await send(routes.urls[0], { body });
+    assert.equal(calls[4], routes.urls[0]);
+    assert.equal(routes.status().active, 'Main');
+  } finally { await db.cleanup(); }
+});
+
+test('RPC routing accepts empty results and respects explicit refusals and cancellation', async () => {
+  const routes = new RpcRoutes('https://main.invalid', 'https://one.invalid');
+  let calls = 0;
+  const send = (response: Response, signal?: AbortSignal) =>
+    routes.send('{"id":1,"method":"getTransaction"}', signal, Date.now, async () => {},
+      async () => { calls++; return response; }, 1000);
+  for (const result of [null, [], 0, false]) await send(Response.json({ id: 1, result }));
+  assert.equal((await send(new Response('', { status: 429 }))).status, 429);
+  await send(Response.json({ error: { code: -32002 } }));
+  await assert.rejects(send(Response.json({}), AbortSignal.abort()));
+  assert.equal(calls, 6);
 });

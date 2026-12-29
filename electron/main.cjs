@@ -627,6 +627,11 @@ async function writeSecureValues(replacements) {
   await fs.rename(temporaryPath, filePath);
 }
 
+const fallbackKeys = ['rpcFallback1', 'rpcFallback2'];
+async function readRpcFallbacks() {
+  return Promise.all(fallbackKeys.map(key => readSecureValue(key)));
+}
+
 async function loadSettingsWithSecrets() {
   const { loadSettings, saveSettings } = await domainModule('settings-store');
   const settings = await loadSettings(settingsPath());
@@ -1049,9 +1054,20 @@ ipcMain.handle('settings:save', async (_event, settings) => {
   if (replacementWallet) replacements.hotWalletSecret = replacementWallet;
   const nextSettings = validateSettings({ ...current, ...settings, sniperPaused: current.sniperPaused, aephiaApiKey: '',
     walletAddress: nextWallet ? getHotWalletAddressFromSecret(nextWallet) : current.walletAddress });
+  const { RpcRoutes, configureRpcRoutes } = await domainModule('rpc-routes');
+  const fallbacks = await readRpcFallbacks();
+  for (const [i, key] of fallbackKeys.entries()) {
+    const raw = String(settings?.[key] || '').trim();
+    if (raw || settings?.[key + 'Clear']) {
+      fallbacks[i] = settings[key + 'Clear'] ? '' : raw;
+      replacements[key] = fallbacks[i];
+    }
+  }
+  new RpcRoutes(nextSettings.rpcUrl, ...fallbacks);
   stopSnipper();
   if (Object.keys(replacements).length) await writeSecureValues(replacements);
   await saveSettings(settingsPath(), nextSettings);
+  configureRpcRoutes(nextSettings.rpcUrl, ...fallbacks);
   setRpcRequestsPerSecond(sharedDatabasePath(), nextSettings.rpcRequestsPerSecond);
   refreshBonusStrategy();
   refreshSnipper();
@@ -1081,7 +1097,10 @@ ipcMain.handle('profile:faction', async () => {
 ipcMain.handle('rpc-limiter:status', async () => {
   await requireAephiaAccess();
   const { getRpcRequestsPerSecond } = await domainModule('fleet-database');
-  return { requestsPerSecond: getRpcRequestsPerSecond(sharedDatabasePath()) };
+  const { getRpcRoutes } = await domainModule('rpc-routes');
+  const routes = getRpcRoutes();
+  return { requestsPerSecond: getRpcRequestsPerSecond(sharedDatabasePath()), ...routes?.status(),
+    configured: [Boolean(routes?.urls[1]), Boolean(routes?.urls[2])] };
 });
 
 ipcMain.handle('rpc-usage:day', async (_event, utcDate) => {
@@ -1368,6 +1387,12 @@ if (!hasSingleInstanceLock) {
   });
   app.whenReady().then(async () => {
     const { installLimitedRpcFetch } = await domainModule('rpc-fetch-limiter');
+    const { loadSettings } = await domainModule('settings-store');
+    const { configureRpcRoutes } = await domainModule('rpc-routes');
+    try {
+      const { rpcUrl } = await loadSettings(settingsPath());
+      configureRpcRoutes(rpcUrl, ...await readRpcFallbacks());
+    } catch { console.warn('Check the saved RPC settings. Fallback routing is unavailable.'); }
     installLimitedRpcFetch(sharedDatabasePath(), INSTANCE.instance);
     createWindow();
     aephiaValidationTimer = setInterval(() => {

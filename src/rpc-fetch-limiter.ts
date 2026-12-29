@@ -1,3 +1,4 @@
+import { getRpcRoutes, type RpcRoutes } from './rpc-routes.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { deferNormalRpcUntil, deferRpcUntil, recordRpcUsageAttempt, tryClaimRpcSlot } from './fleet-database.js';
 
@@ -7,6 +8,7 @@ interface LimitedFetchDependencies {
   now?: () => number;
   sleep?: (delayMs: number) => Promise<void>;
   maxReadAttempts?: number;
+  routes?: RpcRoutes;
 }
 
 const rpcPriority = new AsyncLocalStorage<'normal' | 'urgent'>();
@@ -73,24 +75,40 @@ export function createLimitedRpcFetch(
     if (deadline) init = { ...init, signal };
     const method = safeRpcMethod(parsedMethod);
     const provider = rpcProvider(input);
+    const config = dependencies.routes ?? getRpcRoutes();
+    const routes = provider === 'Direct RPC' && config?.matches(input) ? config : undefined;
     const mayRetry = method !== 'sendTransaction';
     const attempts = mayRetry ? maxReadAttempts : 1;
     let response: Response | null = null;
 
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const claimSlot = async () => {
       for (;;) {
         signal?.throwIfAborted();
         const claim = tryClaimRpcSlot(databasePath, now(), rpcPriority.getStore() === 'urgent');
         if (claim.claimed) break;
         await sleep(Math.max(1, claim.waitMs));
       }
-      const responsePromise = fetchImplementation(input, init);
+    };
+    let lastTarget: string | undefined;
+    const wire = (target: RequestInfo | URL, options: RequestInit | undefined, retry: boolean) => {
+      if (routes) lastTarget = String(target);
+      const pending = fetchImplementation(target, options);
       try {
-        recordRpcUsageAttempt(databasePath, instance, method, provider, attempt > 0, now());
+        recordRpcUsageAttempt(databasePath, instance, method, provider, retry, now());
       } catch {
         // Usage telemetry must never change RPC behavior after a wire attempt starts.
       }
-      response = await responsePromise;
+      return pending;
+    };
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (routes) {
+        response = await routes.send(init!.body as string, signal, now, claimSlot,
+          (url, wireSignal, retry) => wire(url, { ...init, signal: wireSignal }, retry || attempt > 0),
+          rpcPriority.getStore() === 'urgent' ? 1000 : 8000, lastTarget);
+      } else {
+        await claimSlot();
+        response = await wire(input, init, attempt > 0);
+      }
       if (response.status !== 429) return response;
 
       const delayMs = retryAfterMs(response, now()) ?? Math.min(30_000, 1_000 * (2 ** attempt));

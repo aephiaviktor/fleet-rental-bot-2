@@ -57,12 +57,16 @@ async function settle(db: DatabaseSync, settings: AppSettings, active: () => boo
   if (changed) await loadAtlasBalance(settings.walletAddress, settings.rpcUrl);
 }
 
+export function sniperSenderSettings(settings: AppSettings): AppSettings {
+  return { ...settings, useHeliusSender: true, heliusSenderTipSol: settings.senderMaxTipSol };
+}
+
 type Runtime = AppSettings & { hotWalletSecret: string };
 export function startStrategy(file: string, settings: Runtime, allowed: () => boolean, report: (message: string) => void) {
   const db = openStrategyStore(file);
   const {rpcUrl, walletAddress: wallet, playerProfile: profile} = settings;
   const config = strategyFor(db, profile);
-  const fees = { ...settings, useHeliusSender: config.sender, heliusSenderTipSol: settings.senderMaxTipSol };
+  const fees = sniperSenderSettings(settings);
   let stopped = false;
   let online = false;
   let stopFeed: (() => void) | undefined;
@@ -76,7 +80,7 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
     if (settings.sniperPaused) return info('Paused');
     if (!config.valuations.some(v => v.on) && !enabled.length) return info('No enabled rules');
     if (!wallet || !profile || !settings.hotWalletSecret) return info('Set a player profile and signing wallet');
-    if (config.sender && !settings.heliusApiKey?.trim() && !(new URL(rpcUrl).hostname.endsWith('.helius-rpc.com') && new URL(rpcUrl).searchParams.get('api-key'))) return info('Add a Helius project key in Settings');
+    if (!settings.heliusApiKey?.trim() && !(new URL(rpcUrl).hostname.endsWith('.helius-rpc.com') && new URL(rpcUrl).searchParams.get('api-key'))) return info('Add a Helius project key in Settings');
     const sdk = rentalSdk();
     const rpc = createSolanaRpc(rpcUrl);
     const needsRoster = config.valuations.some(v => v.on) || enabled.some(rule => rule.conditions.some(c => c.key === 'ship' || c.key === 'exclude'));
@@ -147,9 +151,7 @@ export function startStrategy(file: string, settings: Runtime, allowed: () => bo
           return info(fleet.name + ' · duplicate or 24h limit reached');
         }
         recordPendingFunding(wallet, signed.wire, cost);
-        const sent = fees.useHeliusSender
-          ? submitPreparedToHelius(signed.wire, fees, AbortSignal.timeout(6000))
-          : rpc.sendTransaction(signed.wire, {encoding:'base64',skipPreflight:true,maxRetries:0n}).send({abortSignal:AbortSignal.timeout(6000)});
+        const sent = submitPreparedToHelius(signed.wire, fees, AbortSignal.timeout(6000));
         info(fleet.name + ' · sent in ' + elapsed + ' ms · confirmation pending');
         void sent.catch(() => info(fleet.name + ' · acknowledgement unavailable, checking signature'));
       } finally {

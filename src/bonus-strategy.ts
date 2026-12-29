@@ -239,6 +239,11 @@ export function chainNow(fleet: BonusFleet): number {
 
 type BonusAttemptResult = { status: 'waiting' | 'warning' | 'pending' | 'submitted'; detail: string };
 
+export function bonusRpcSettings(settings: AppSettings): AppSettings {
+  return { ...settings, transactionPriorityFeeMicroLamports: settings.bonusSender.transactionPriorityFeeMicroLamports,
+    useHeliusSender: false, heliusSenderTipSol: 0 };
+}
+
 export async function executeBonusBid(
   entry: BonusEntry, rule: BonusRule, fleet: BonusFleet, settings: RuntimeSettings,
   dataDirectory: string, historyFile: string, stillEnabled: () => Promise<boolean>, openingOnly = false,
@@ -247,7 +252,7 @@ export async function executeBonusBid(
   const warning = (detail: string): BonusAttemptResult => ({ status: 'warning', detail });
   if (openingOnly && fleet.raw.queuedRental) return waiting('Reservation already has a bid');
   const { walletAddress, playerProfile, rpcUrl } = settings;
-  const senderSettings = { ...settings, ...settings.bonusSender };
+  const senderSettings = bonusRpcSettings(settings);
   const contract = entry.contractAddress;
   const rpc = createSolanaRpc(rpcUrl);
 
@@ -315,11 +320,10 @@ export async function executeBonusBid(
     }
 
     recordPendingFunding(walletAddress, prepared.wire, required);
-    // Funding is reserved before sending, so the wallet lock can be released while Sender responds.
+    // Funding is reserved before sending, so the wallet lock can be released while the RPC responds.
     return { failure: submitPreparedTransaction(prepared.wire, senderSettings).then(
       () => null,
-      (error: unknown) => error instanceof Error && error.message.startsWith('Helius Sender HTTP ')
-        ? error.message : 'Bid acknowledgement unavailable',
+      () => 'Bid acknowledgement unavailable',
     ) };
   }));
   if (!('failure' in submission)) return submission;

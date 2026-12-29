@@ -384,7 +384,6 @@ async function editSnipper(save) {
       config.maxCost = $('snipper-cost').valueAsNumber;
       config.maxRentals = $('snipper-limit').valueAsNumber;
       config.crew = $('snipper-crew').checked;
-      config.sender = $('snipper-max').checked;
       if (checking) {
         const preview = await snipperApi.checkSniper(snipperData.profile,config);
         if (generation !== snipperRequest) return;
@@ -408,7 +407,6 @@ async function editSnipper(save) {
     $('snipper-cost').value = result.config.maxCost;
     $('snipper-limit').value = result.config.maxRentals;
     $('snipper-crew').checked = result.config.crew;
-    $('snipper-max').checked = result.config.sender;
     $('snipper-status').textContent = result.message;
     $('snipper-result').textContent = save ? 'Saved' : '';
     renderValuation();

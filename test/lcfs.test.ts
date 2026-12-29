@@ -789,11 +789,12 @@ test('a transient counter-build failure preserves the primary result and retries
   assert.ok(f.events.some(e => e.status === 'failed' && /Counter preparation/.test(e.detail)));
 });
 
-test('adaptive Sender Max uses a strict two-second threshold and respects fixed mode', () => {
+test('Sender Max always uses a strict two-second threshold', () => {
   const settings = { ...DEFAULT_SETTINGS, senderMaxTipSol: 0.002 };
   assert.equal(lcfsSenderSettings(settings, 2000).heliusSenderTipSol, 0.000005);
   assert.equal(lcfsSenderSettings(settings, 1999).heliusSenderTipSol, 0.002);
-  assert.equal(lcfsSenderSettings({ ...settings, adaptiveSenderMax: false }, 500).heliusSenderTipSol, 0.000005);
+  const legacy = { ...settings, adaptiveSenderMax: false };
+  assert.equal(lcfsSenderSettings(legacy, 500).heliusSenderTipSol, 0.002);
 });
 
 test('recent bids and warm-up wallets use standard tips until less than two seconds remain', async () => {

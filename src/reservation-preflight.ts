@@ -141,7 +141,7 @@ export function collectReservationPreflights(
     const plan = planLcfsReservation(entry, snapshot, position, nowMs);
     if (plan.kind !== 'ready' || plan.watchOnly) continue;
     const key = JSON.stringify([settings.rpcUrl, settings.walletAddress, settings.playerProfile, settings.transactionPriorityFeeMicroLamports,
-      settings.heliusSenderTipSol, settings.senderMaxTipSol, settings.adaptiveSenderMax, entry.id, entry.contractAddress, entry.requestedDurationSeconds, entry.maximumRentalRateAtlasPerDay,
+      settings.heliusSenderTipSol, settings.senderMaxTipSol, entry.id, entry.contractAddress, entry.requestedDurationSeconds, entry.maximumRentalRateAtlasPerDay,
       entry.maximumReservationBidAtlas, contractKey(snapshot)]);
     candidates.push({ key, row });
     const result = cached.get(key);

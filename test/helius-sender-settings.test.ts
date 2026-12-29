@@ -4,6 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { address } from '@solana/kit';
 import { lcfsFeeInstructions, submitPreparedTransaction, submitPreparedToHelius, checkSenderAccess, onSenderUnauthorized } from '../src/lcfs.js';
+import { bonusRpcSettings } from '../src/bonus-strategy.js';
 import { DEFAULT_SETTINGS, validateSettings } from '../src/settings-store.js';
 
 test('Helius Sender defaults on for Fleet Reservations and off for Bonus Strategy', () => {
@@ -11,7 +12,7 @@ test('Helius Sender defaults on for Fleet Reservations and off for Bonus Strateg
   assert.equal(DEFAULT_SETTINGS.transactionPriorityFeeMicroLamports, 1_000);
   assert.equal(DEFAULT_SETTINGS.heliusSenderTipSol, 0.000005);
   assert.deepEqual(DEFAULT_SETTINGS.bonusSender, {
-    useHeliusSender: false, transactionPriorityFeeMicroLamports: 1_000, heliusSenderTipSol: 0.0002,
+    transactionPriorityFeeMicroLamports: 1_000,
   });
   assert.equal('aggressiveSendIntervalMs' in DEFAULT_SETTINGS, false);
   assert.equal('heliusPriorityFeeMaxMicroLamports' in DEFAULT_SETTINGS, false);
@@ -30,7 +31,11 @@ test('legacy settings preserve Fleet Reservations preferences and default Bonus 
   const high = validateSettings({ ...legacy, heliusSenderTipSol: 0.002 });
   assert.equal(high.senderMaxTipSol, 0.002);
   assert.equal(high.heliusSenderTipSol, 0.000005);
-  assert.equal(high.adaptiveSenderMax, true);
+  assert.equal('adaptiveSenderMax' in high, false);
+  const fixed = validateSettings({ ...DEFAULT_SETTINGS, adaptiveSenderMax: false, heliusSenderTipSol: 0.002 });
+  assert.equal(fixed.senderMaxTipSol, 0.002);
+  assert.equal(fixed.heliusSenderTipSol, 0.000005);
+  assert.deepEqual(validateSettings(fixed), fixed);
   assert.deepEqual(validateSettings(high), high);
   assert.throws(() => validateSettings({ ...high, senderMaxTipSol: 0.0009 }), /Sender Max tip/);
   assert.throws(() => validateSettings({ ...high, heliusSenderTipSol: 0.001 }), /standard tip/);
@@ -43,7 +48,7 @@ test('legacy settings preserve Fleet Reservations preferences and default Bonus 
   assert.equal(validateSettings({ ...legacy, heliusSenderTipSol: 0.0001 }).useHeliusSender, false);
 });
 
-test('each sender validates and retains its own priority fee and tip', () => {
+test('Bonus Strategy preserves the priority fee and discards legacy Sender options', () => {
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, transactionPriorityFeeMicroLamports: 1.5 }), /Transaction priority fee/);
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: true, heliusSenderTipSol: 0.000004 }), /at least 0.000005 SOL/);
   assert.equal(validateSettings({ ...DEFAULT_SETTINGS, useHeliusSender: false, heliusSenderTipSol: 0.0001 }).heliusSenderTipSol, 0.0001);
@@ -51,11 +56,12 @@ test('each sender validates and retains its own priority fee and tip', () => {
   const settings = validateSettings({ ...DEFAULT_SETTINGS, bonusSender });
   assert.equal(settings.useHeliusSender, true);
   assert.equal(settings.transactionPriorityFeeMicroLamports, 1_000);
-  assert.deepEqual(settings.bonusSender, bonusSender);
-  assert.throws(() => validateSettings({ ...settings, bonusSender: { ...bonusSender, useHeliusSender: true } }), /tip for Bonus Strategy/);
+  assert.deepEqual(settings.bonusSender, { transactionPriorityFeeMicroLamports: 2500 });
+  assert.deepEqual(validateSettings({ ...settings, bonusSender: { ...bonusSender, useHeliusSender: true } }).bonusSender, settings.bonusSender);
+  assert.throws(() => validateSettings({ ...settings, bonusSender: { ...bonusSender, transactionPriorityFeeMicroLamports: 0 } }), /priority fee for Bonus Strategy/);
 });
 
-test('Settings UI exposes independent sender controls in the two strategy sections', async () => {
+test('Settings UI keeps only a priority fee for Bonus Strategy', async () => {
   const [html, renderer] = await Promise.all([
     readFile(new URL('../../ui/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../../ui/app.js', import.meta.url), 'utf8'),
@@ -65,8 +71,9 @@ test('Settings UI exposes independent sender controls in the two strategy sectio
   assert.ok(fleet >= 0 && bonus > fleet);
   for (const name of ['use-helius-sender', 'transaction-priority-fee', 'helius-sender-tip']) {
     assert.match(html.slice(fleet, bonus), new RegExp(`id="settings-${name}"`));
-    assert.match(html.slice(bonus), new RegExp(`id="settings-bonus-${name}"`));
   }
+  assert.match(html.slice(bonus), /id="settings-bonus-transaction-priority-fee"/);
+  assert.doesNotMatch(html + renderer, /settings-bonus-(use-helius-sender|helius-sender-tip)/);
   assert.match(renderer, /useHeliusSender/);
   assert.match(renderer, /heliusSenderTipSol/);
   assert.doesNotMatch(html, /settings-aggressive-send-interval|settings-helius-priority-fee-max/);
@@ -95,35 +102,34 @@ test('Settings UI exposes independent sender controls in the two strategy sectio
   assert.equal(status.className,'check-error');
   assert.match(status.textContent,/rejected/);
   settingsUi.renderSenderSettings(DEFAULT_SETTINGS);
-  const adaptive = control('settings-adaptive-sender-max');
+  assert.doesNotMatch(html + renderer, /settings-adaptive-sender-max|snipper-max/);
+  const fleetToggle = control('settings-use-helius-sender');
   const maxTip = control('settings-sender-max-tip');
-  assert.ok(adaptive.checked && !maxTip.disabled);
+  fleetToggle.checked = false;
+  fleetToggle.onchange!();
+  assert.ok(control('settings-helius-sender-tip').disabled);
+  assert.ok(!maxTip.disabled && !maxTip.label.hidden);
   maxTip.value = '0.002';
-  assert.equal(settingsUi.readSenderSettings('settings-', DEFAULT_SETTINGS).senderMaxTipSol, 0.002);
-  adaptive.checked = false;
-  adaptive.onchange!();
-  assert.ok(maxTip.disabled && maxTip.label.hidden);
-  assert.equal(settingsUi.readSenderSettings('settings-', DEFAULT_SETTINGS).adaptiveSenderMax, false);
-  const tip = control('settings-bonus-helius-sender-tip');
-  const toggle = control('settings-bonus-use-helius-sender');
-  assert.ok(tip.label.hidden && tip.disabled);
+  assert.equal(settingsUi.readSenderSettings(DEFAULT_SETTINGS).senderMaxTipSol, 0.002);
+  assert.equal(settingsUi.readSenderSettings(DEFAULT_SETTINGS).useHeliusSender, false);
+  fleetToggle.checked = true;
+  fleetToggle.onchange!();
+  const fee = control('settings-bonus-transaction-priority-fee');
+  fee.value = '2500';
+  assert.equal(settingsUi.readSenderSettings(DEFAULT_SETTINGS).bonusSender.transactionPriorityFeeMicroLamports, 2500);
   assert.equal(control('settings-helius-sender-tip').disabled, false);
-  toggle.checked = true;
-  toggle.onchange!();
-  assert.ok(!tip.label.hidden && !tip.disabled);
-  tip.value = '0.0007';
-  assert.equal(settingsUi.readSenderSettings('settings-bonus-', DEFAULT_SETTINGS.bonusSender).heliusSenderTipSol, 0.0007);
-  toggle.checked = false;
-  toggle.onchange!();
-  assert.ok(tip.label.hidden && tip.disabled);
-  assert.equal(settingsUi.readSenderSettings('settings-bonus-', DEFAULT_SETTINGS.bonusSender).heliusSenderTipSol, 0.0002);
 });
 
-test('FCFS can use the configured RPC, with priority fee and no Helius tip', async () => {
+test('FCFS always uses direct RPC even with legacy Sender Max enabled', async () => {
   const wallet = address('FiELMQBWWxRtv78dQQcpD2McCsrRZMhgbXETrH1EyMk7');
   const rpcUrl = 'https://rpc.example.test';
-  const settings = { ...DEFAULT_SETTINGS, rpcUrl, ...DEFAULT_SETTINGS.bonusSender, transactionPriorityFeeMicroLamports: 2500 };
-  const helius = { ...settings, useHeliusSender: true, heliusApiKey: 'example' };
+  const legacy = { ...DEFAULT_SETTINGS, rpcUrl,
+    bonusSender: { useHeliusSender: true, heliusSenderTipSol: 0.001, transactionPriorityFeeMicroLamports: 2500 } };
+  const settings = bonusRpcSettings(legacy);
+  assert.equal(settings.useHeliusSender, false);
+  assert.equal(settings.heliusSenderTipSol, 0);
+  assert.equal(legacy.useHeliusSender, true);
+  const helius = { ...legacy, heliusApiKey: 'example' };
   const directFees = lcfsFeeInstructions(settings, wallet);
   assert.equal(directFees.length, 1);
   assert.equal(Buffer.from(directFees[0].data!).readBigUInt64LE(1), 2500n);

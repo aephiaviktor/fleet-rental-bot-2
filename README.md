@@ -16,9 +16,12 @@ stored key with `GET https://api.aephia.com/token/validate`; only HTTP 204 unloc
 Missing, rejected, unreadable, or temporarily unverifiable access blocks functional IPC and
 pauses automated bidding. The key is revalidated every five minutes and checked before submission.
 
-Fleet Reservations and Bonus Strategy have independent Helius Sender toggles, transaction priority
-fees in microLamports/CU, and Sender tips in SOL. Helius Sender defaults to on for Fleet Reservations
-and off for Bonus Strategy. Fleet Reservations also has the LCFS lead time (five seconds by default).
+Fleet Reservations uses the standard Sender tip when at least two seconds remain and Sender Max
+for later bids, including warm-up closing bids at T−1. The default LCFS lead time is five seconds.
+Turning off Helius Sender under Fleet Reservations disables LCFS. Sniper Strategy always uses
+Sender Max with the shared Max tip and Fleet Reservations priority fee, even when LCFS is off.
+Bonus Strategy has its own priority fee in microLamports/CU.
+
 The RPC Usage view records
 actual wire attempts in the shared database and reports UTC-day totals by instance, safe RPC
 method name, provider, and retry count without storing URLs, keys, parameters, wallets, or
@@ -42,8 +45,7 @@ The **Demand · last period** column automatically counts distinct wallets with
 successful bids during the full last completed reservation period. Select a count
 to see the exact window and transaction links.
 Verified results are reused until the rental state changes. Incomplete history and RPC failures are shown separately from a verified zero.
-FCFS is saved per Player Profile and uses the signing wallet. When Helius Sender is off for
-Bonus Strategy, FCFS submits through the configured RPC without a Sender tip.
+FCFS is saved per Player Profile and uses the signing wallet. FCFS always submits through the configured RPC without a Sender tip.
 For fleets also in Fleet Reservations, FCFS checks that the fleet is enabled and safe.
 
 FCFS checks only enabled fleets. At startup it checks those fleets for open reservations in a batch,

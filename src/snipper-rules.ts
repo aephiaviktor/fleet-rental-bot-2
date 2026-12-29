@@ -64,7 +64,7 @@ function validateValuation(input: Valuation): Valuation {
 }
 
 export function validateStrategy(input: Strategy): Strategy {
-  if (!input || !Array.isArray(input.rules) || typeof input.crew !== 'boolean' || typeof input.sender !== 'boolean')
+  if (!input || !Array.isArray(input.rules) || typeof input.crew !== 'boolean')
     throw new Error('Invalid Sniper Strategy');
   // v0.1.84 kept a single placeholder even when no valuation was configured.
   const legacy = (input as Strategy & {valuation?: Valuation}).valuation;
@@ -100,7 +100,8 @@ export function validateStrategy(input: Strategy): Strategy {
     return { on: rule.on, days: number(rule.days, 1, true), maxRate: number(rule.maxRate, 0.00000001), conditions };
   });
   return { maxCost: number(input.maxCost, 0.00000001), maxRentals: number(input.maxRentals, 1, true),
-    crew: input.crew, sender: input.sender, rules, valuations };
+    // Retain the field in exports for older versions. Imports cannot disable Sender Max.
+    crew: input.crew, sender: true, rules, valuations };
 }
 
 export function eligibleRules(config: Strategy, listing: Listing) {

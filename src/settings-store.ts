@@ -23,9 +23,8 @@ export interface AppSettings extends SenderSettings {
   refreshIntervalSeconds: number;
   lcfsLeadTimeSeconds: number;
   sniperPaused: boolean;
-  adaptiveSenderMax: boolean;
   senderMaxTipSol: number;
-  bonusSender: SenderSettings;
+  bonusSender: Pick<SenderSettings, 'transactionPriorityFeeMicroLamports'>;
   /** Retained only to migrate early 0.1.x settings; no longer shown in the UI. */
   walletAddress: string;
   /** Retained only to keep unsigned review compatibility during migration. */
@@ -35,10 +34,8 @@ export interface AppSettings extends SenderSettings {
 const LEGACY_TIP_SOL = 0.0002;
 const MIN_HELIUS_TIP_SOL = 0.000005;
 export const SENDER_MAX_MINIMUM_SOL = 0.001;
-const DEFAULT_BONUS_SENDER: SenderSettings = {
-  useHeliusSender: false,
+const DEFAULT_BONUS_SENDER = {
   transactionPriorityFeeMicroLamports: 1_000,
-  heliusSenderTipSol: LEGACY_TIP_SOL,
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -50,9 +47,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   warmUpAddresses: [],
   rpcRequestsPerSecond: 10,
   refreshIntervalSeconds: 60,
-  ...DEFAULT_BONUS_SENDER,
+  transactionPriorityFeeMicroLamports: 1_000,
   sniperPaused: false,
-  adaptiveSenderMax: true,
   senderMaxTipSol: SENDER_MAX_MINIMUM_SOL,
   heliusSenderTipSol: MIN_HELIUS_TIP_SOL,
   useHeliusSender: true,
@@ -75,7 +71,7 @@ function validateSenderSettings(value: unknown, defaults: SenderSettings, sectio
   }
   const useHeliusSender = candidate.useHeliusSender ?? defaults.useHeliusSender;
   if (typeof useHeliusSender !== 'boolean') throw new Error(`Use Helius Sender for ${section} must be a boolean`);
-  const minimum = section === 'Bonus Strategy' ? LEGACY_TIP_SOL : MIN_HELIUS_TIP_SOL;
+  const minimum = MIN_HELIUS_TIP_SOL;
   if (useHeliusSender && heliusSenderTipSol < minimum) {
     throw new Error(`Helius Sender tip for ${section} must be at least ${minimum} SOL when enabled`);
   }
@@ -84,7 +80,7 @@ function validateSenderSettings(value: unknown, defaults: SenderSettings, sectio
 
 export function validateSettings(value: unknown): AppSettings {
   if (typeof value !== 'object' || value === null) throw new Error('Settings must be an object');
-  const candidate = value as Partial<AppSettings> & { useSStrategy?: boolean; usturPlayerProfile?: unknown };
+  const candidate = value as Partial<AppSettings> & { adaptiveSenderMax?: boolean; useSStrategy?: boolean; usturPlayerProfile?: unknown };
   if (candidate.version !== 1) throw new Error('Unsupported settings version');
   if (typeof candidate.rpcUrl !== 'string') throw new Error('RPC URL is required');
   let url: URL;
@@ -131,22 +127,26 @@ export function validateSettings(value: unknown): AppSettings {
   const fleetDefaults = typeof legacyTip === 'number' && legacyTip < LEGACY_TIP_SOL
     ? { ...DEFAULT_SETTINGS, useHeliusSender: false } : DEFAULT_SETTINGS;
   const fleetSender = validateSenderSettings(candidate, fleetDefaults, 'Fleet Reservations');
-  const adaptiveSenderMax = candidate.adaptiveSenderMax ?? DEFAULT_SETTINGS.adaptiveSenderMax;
-  if (typeof adaptiveSenderMax !== 'boolean') throw new Error('Adaptive Sender Max must be a boolean');
   let senderMaxTipSol = candidate.senderMaxTipSol ?? DEFAULT_SETTINGS.senderMaxTipSol;
-  if (candidate.adaptiveSenderMax === undefined && candidate.senderMaxTipSol === undefined) {
-    if (fleetSender.heliusSenderTipSol >= SENDER_MAX_MINIMUM_SOL) senderMaxTipSol = fleetSender.heliusSenderTipSol;
-    if (fleetSender.heliusSenderTipSol === LEGACY_TIP_SOL || fleetSender.heliusSenderTipSol >= SENDER_MAX_MINIMUM_SOL) {
-      fleetSender.heliusSenderTipSol = MIN_HELIUS_TIP_SOL;
-    }
+  const legacyFixed = candidate.adaptiveSenderMax === false || candidate.senderMaxTipSol === undefined;
+  if (legacyFixed && Math.round(fleetSender.heliusSenderTipSol * 1e9) >= 1_000_000) {
+    // Preserve a previously fixed Max tip for urgent sends only.
+    senderMaxTipSol = Math.max(SENDER_MAX_MINIMUM_SOL, fleetSender.heliusSenderTipSol);
+    fleetSender.heliusSenderTipSol = MIN_HELIUS_TIP_SOL;
+  } else if (candidate.adaptiveSenderMax === undefined && candidate.senderMaxTipSol === undefined
+    && fleetSender.heliusSenderTipSol === LEGACY_TIP_SOL) {
+    fleetSender.heliusSenderTipSol = MIN_HELIUS_TIP_SOL;
   }
   if (!Number.isFinite(senderMaxTipSol) || senderMaxTipSol < SENDER_MAX_MINIMUM_SOL) {
     throw new Error('Sender Max tip must be at least 0.001 SOL');
   }
-  if (adaptiveSenderMax && fleetSender.useHeliusSender && Math.round(fleetSender.heliusSenderTipSol * 1e9) >= 1_000_000) {
-    throw new Error('Adaptive standard tip must be below 0.001 SOL');
+  if (fleetSender.useHeliusSender && Math.round(fleetSender.heliusSenderTipSol * 1e9) >= 1_000_000) {
+    throw new Error('Fleet Reservations standard tip must be below 0.001 SOL');
   }
-  const bonusSender = validateSenderSettings(candidate.bonusSender ?? {}, DEFAULT_BONUS_SENDER, 'Bonus Strategy');
+  // Older files also contain a Sender switch and tip. FCFS only retains the priority fee.
+  const fee = candidate.bonusSender?.transactionPriorityFeeMicroLamports ?? DEFAULT_BONUS_SENDER.transactionPriorityFeeMicroLamports;
+  if (!Number.isInteger(fee) || fee < 1) throw new Error('Transaction priority fee for Bonus Strategy must be a positive integer');
+  const bonusSender = { transactionPriorityFeeMicroLamports: fee };
   const configuredLcfsLeadTimeSeconds = candidate.lcfsLeadTimeSeconds ?? 5;
   if (!Number.isInteger(configuredLcfsLeadTimeSeconds) || configuredLcfsLeadTimeSeconds < 0) {
     throw new Error('LCFS lead time must be a non-negative integer number of seconds');
@@ -165,7 +165,6 @@ export function validateSettings(value: unknown): AppSettings {
     ...fleetSender,
     // Do not arm formerly disabled rules when upgrading.
     sniperPaused: candidate.sniperPaused === true || candidate.useSStrategy === false,
-    adaptiveSenderMax,
     senderMaxTipSol,
     lcfsLeadTimeSeconds,
     bonusSender,

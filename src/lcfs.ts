@@ -202,7 +202,7 @@ export function evaluateLcfsEligibility(
 }
 
 export function lcfsSenderSettings(settings: AppSettings, remainingMs: number): AppSettings {
-  return settings.adaptiveSenderMax && remainingMs < 2_000
+  return remainingMs < 2_000
     ? { ...settings, heliusSenderTipSol: settings.senderMaxTipSol }
     : settings;
 }

@@ -13,7 +13,7 @@ import { ATLAS_MINT } from '../src/funding.js';
 import { createSenderTransactionPreparer } from '../src/lcfs.js';
 import { rentalSdk } from '../src/rental-sdk.js';
 import { createRuleChecker, scanMarket, preview } from '../src/snipper-check.js';
-import { listingAt, opportunity } from '../src/snipper.js';
+import { listingAt, opportunity, sniperSenderSettings } from '../src/snipper.js';
 
 const key = (n: number) => getAddressDecoder().decode(Buffer.alloc(32,n));
 const listing = { owner:key(1), rate:3000, minDays:1, maxDays:24, delay:1 };
@@ -558,4 +558,20 @@ test('Sniper JSON rejects malformed, incomplete or incompatible files before mer
   assert.throws(()=>importSniperRules(JSON.stringify({...file,rules:[{...imp,conditions:[]}]})),/condition/);
   file.valuations[0].ships[0].name='Unknown';
   assert.throws(()=>importSniperRules(JSON.stringify(file)),/Choose a ship/);
+});
+
+test('Sniper always uses the shared Max tip, including older direct-RPC rules and disabled LCFS', () => {
+  const legacy = { ...defaults, sender: false, rules: [imp] };
+  assert.equal(validateStrategy(legacy).sender, true);
+  const db = openStrategyStore(':memory:');
+  try {
+    saveStrategy(db, 'profile', legacy);
+    assert.deepEqual(strategyFor(db, 'profile'), { ...legacy, sender: true });
+  } finally { db.close(); }
+  const settings = { ...DEFAULT_SETTINGS, useHeliusSender:false, senderMaxTipSol:0.002, transactionPriorityFeeMicroLamports:3456 };
+  const fees = sniperSenderSettings(settings);
+  assert.equal(fees.useHeliusSender, true);
+  assert.equal(fees.heliusSenderTipSol, 0.002);
+  assert.equal(fees.transactionPriorityFeeMicroLamports, 3456);
+  assert.equal(settings.useHeliusSender, false);
 });

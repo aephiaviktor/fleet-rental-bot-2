@@ -162,15 +162,32 @@ test('direct fallback preserves signed bytes and only confirms Main after succes
   } finally { await db.cleanup(); }
 });
 
-test('RPC routing accepts empty results and respects explicit refusals and cancellation', async () => {
+test('RPC routing accepts empty results and respects transaction rejection and cancellation', async () => {
   const routes = new RpcRoutes('https://main.invalid', 'https://one.invalid');
   let calls = 0;
   const send = (response: Response, signal?: AbortSignal) =>
     routes.send('{"id":1,"method":"getTransaction"}', signal, Date.now, async () => {},
       async () => { calls++; return response; }, 1000);
   for (const result of [null, [], 0, false]) await send(Response.json({ id: 1, result }));
-  assert.equal((await send(new Response('', { status: 429 }))).status, 429);
   await send(Response.json({ error: { code: -32002 } }));
   await assert.rejects(send(Response.json({}), AbortSignal.abort()));
-  assert.equal(calls, 6);
+  assert.equal(calls, 5);
+});
+
+test('direct rate and credit errors advance through the configured endpoints', async () => {
+  const routes = new RpcRoutes('https://main.invalid', 'https://one.invalid', 'https://two.invalid');
+  const db = await temporaryDatabase();
+  let now = Date.parse('2026-09-16T10:00:00Z');
+  const calls: string[] = [];
+  try {
+    const send = createLimitedRpcFetch(db.path, 'MUD', async input => {
+      calls.push(String(input));
+      if (calls.length === 1) return new Response('', { status: 429 });
+      if (calls.length === 2) return Response.json({ error: { code: -32600, message: 'Credits exhausted' } });
+      return Response.json({ id: 1, result: 0 });
+    }, { routes, now: () => now, sleep: async ms => { now += ms; } });
+    await send(routes.urls[0], { body: '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' });
+    assert.deepEqual(calls, routes.urls);
+    assert.equal(routes.status().active, 'Fallback 2');
+  } finally { await db.cleanup(); }
 });

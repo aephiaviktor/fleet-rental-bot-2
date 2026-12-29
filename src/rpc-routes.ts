@@ -4,32 +4,31 @@ function restricted(message: unknown) {
 
 function terminalError(value: unknown) {
   const error = value as { message?: string; code?: number } | null;
-  return restricted(error?.message ?? error) || restricted(error?.code)
-    || /simulation failed|transaction rejected|preflight failure|instruction error|custom program error|blockhash not found|block height exceeded|insufficient funds|invalid param|already processed|signature verification failed/i.test(String(error?.message ?? value))
+  if (restricted(error?.message ?? error) || restricted(error?.code)) return false;
+  return /simulation failed|transaction rejected|preflight failure|instruction error|custom program error|blockhash not found|block height exceeded|insufficient funds|invalid param|already processed|signature verification failed/i.test(String(error?.message ?? value))
     || [-32600, -32601, -32602, -32002, -32003, -32006, -32010, -32012, -32013, -32015].includes(Number(error?.code));
 }
 
 // 'stop' propagates a refusal without reporting successful recovery.
 async function inspectRpc(response: Response, body: string) {
   if (!response) return 'Missing response';
-  if ([401, 402, 403, 429].includes(response.status)) return 'stop';
-  if (!response.ok && response.status >= 400 && response.status < 500 && ![404, 408, 410].includes(response.status)) return 'stop';
+  if ([401, 402, 403, 429].includes(response.status)) return 'HTTP ' + response.status;
   let request;
   try { request = JSON.parse(body); } catch { /* opaque body */ }
   let payload;
   if (typeof response.clone !== 'function') return 'Invalid RPC response';
   const raw = await response.clone().text();
   try { payload = JSON.parse(raw); }
-  catch { return restricted(raw) ? 'stop' : 'Invalid RPC response'; }
+  catch { return restricted(raw) ? 'RPC provider refused request' : 'Invalid RPC response'; }
   const replies = Array.isArray(payload) ? payload : [payload];
   if (replies.some((item: any) => item?.error && terminalError(item.error))) return 'stop';
-  if (!response.ok) return restricted(raw) ? 'stop' : 'HTTP ' + response.status;
+  if (!response.ok) return restricted(raw) ? 'RPC provider refused request' : 'HTTP ' + response.status;
   const requests = Array.isArray(request) ? request : [request];
   if (!replies.length || Array.isArray(payload) !== Array.isArray(request) || requests.length !== replies.length) return 'Incomplete RPC response';
   const expected = new Map<unknown, {method?: string}>(requests.map((item: any): [unknown, {method?: string}] => [item?.id, item]));
   for (const reply of replies) {
     if (!reply || typeof reply !== 'object' || (reply.jsonrpc !== undefined && reply.jsonrpc !== '2.0')) return 'Malformed RPC response';
-    if (reply.error) return 'RPC node unavailable';
+    if (reply.error) return restricted(reply.error.message) ? 'RPC provider refused request' : 'RPC node unavailable';
     if (!Object.hasOwn(reply, 'result')) return 'Missing RPC result';
     if (expected.has(undefined)) continue;
     if (!expected.has(reply.id)) return 'Unmatched RPC response';
